@@ -11,18 +11,48 @@ table 51020 "TOO Pipou Archive Dict."
 
     fields
     {
-        field(1; "Archive ID"; Guid) { }
-        field(10; "File Name"; Text[70]) { } // sanitized "<ParentTable>$<ParentPKField>", matches "TOO Pipou Archive Fields"."Dictionary File Name"
-        field(15; "Field No."; Integer) { }  // parent primary key field whose values the dictionary holds
-        field(20; "Table No."; Integer) { }  // parent table : the build groups by it, and it is what the rebuild reads
-        field(25; "Dedup Values"; Boolean) { } // parent primary key has several fields : the column repeats, only distinct values are kept
-        field(30; "Entry Count"; Integer) { }
-        field(40; "Built At"; DateTime) { } // 0DT = planned but not built yet : the reader builds it itself
-        field(45; Used; Boolean) { }        // a column actually encoded a value against it : the others are left out of the archive
-        field(50; "Thread No."; Integer) { } // export thread that builds it : the one that exports the parent table
-        field(55; "Inline Build"; Boolean) { } // filled from the export loop of the parent instead of a read of its own
-        field(60; "Option Map"; Boolean) { } // dense byte -> enum member ordinal : pure metadata, no parent table behind it
-        field(100; Data; Blob) { Compressed = false; }
+        field(1; "Archive ID"; Guid) {
+            ToolTip = 'Specifies the archive that contains this foreign key dictionary.', Comment = 'Spécifie l''archive qui contient ce dictionnaire de clés étrangères.';
+        }
+        field(10; "File Name"; Text[70]) {
+            ToolTip = 'Contains the sanitized name of the dictionary, made of the parent table and its primary key field.', Comment = 'Contient le nom normalisé du dictionnaire, composé de la table parente et de son champ de clé primaire.';
+        } // sanitized "<ParentTable>$<ParentPKField>", matches "TOO Pipou Archive Fields"."Dictionary File Name"
+        field(15; "Field No."; Integer) {
+            ToolTip = 'Specifies the number of the primary key field of the parent table whose values the dictionary holds.', Comment = 'Spécifie le numéro du champ de clé primaire de la table parente dont le dictionnaire contient les valeurs.';
+        }  // parent primary key field whose values the dictionary holds
+        field(20; "Table No."; Integer) {
+            ToolTip = 'Specifies the number of the parent table whose primary key values the dictionary holds.', Comment = 'Spécifie le numéro de la table parente dont le dictionnaire contient les valeurs de clé primaire.';
+        }  // parent table : the build groups by it, and it is what the rebuild reads
+        field(25; "Dedup Values"; Boolean) {
+            ToolTip = 'Indicates that the parent primary key has several fields, so only the distinct values are kept in the dictionary.', Comment = 'Indique que la clé primaire de la table parente comporte plusieurs champs, de sorte que seules les valeurs distinctes sont conservées dans le dictionnaire.';
+        } // parent primary key has several fields : the column repeats, only distinct values are kept
+        field(30; "Entry Count"; Integer) {
+            ToolTip = 'Shows the number of values stored in the dictionary.', Comment = 'Affiche le nombre de valeurs stockées dans le dictionnaire.';
+        }
+        field(40; "Built At"; DateTime) {
+            ToolTip = 'Shows when the dictionary was built; it stays empty while the dictionary is planned but not built yet.', Comment = 'Affiche quand le dictionnaire a été construit ; il reste vide tant que le dictionnaire est planifié mais pas encore construit.';
+        } // 0DT = planned but not built yet : the reader builds it itself
+        field(45; Used; Boolean) {
+            ToolTip = 'Indicates that at least one column encoded a value against this dictionary; unused ones are left out of the archive.', Comment = 'Indique qu''au moins une colonne a encodé une valeur à l''aide de ce dictionnaire ; les dictionnaires inutilisés sont exclus de l''archive.';
+        }        // a column actually encoded a value against it : the others are left out of the archive
+        field(50; "Thread No."; Integer) {
+            ToolTip = 'Specifies the number of the export thread that builds the dictionary, which is the one exporting the parent table.', Comment = 'Spécifie le numéro du thread d''export qui construit le dictionnaire, soit celui qui exporte la table parente.';
+        } // export thread that builds it : the one that exports the parent table
+        field(55; "Inline Build"; Boolean) {
+            ToolTip = 'Indicates that the dictionary is filled while the parent table is exported, instead of by a separate read of the table.', Comment = 'Indique que le dictionnaire est rempli pendant l''export de la table parente, au lieu d''une lecture distincte de la table.';
+        } // filled from the export loop of the parent instead of a read of its own
+        field(60; "Option Map"; Boolean) {
+            ToolTip = 'Indicates that the dictionary maps the member ordinals of an enum, so no parent table stands behind it.', Comment = 'Indique que le dictionnaire associe les numéros de membres d''une énumération, sans table parente derrière lui.';
+        } // member ordinals of one enum (CARC i32 dictionary) : pure metadata, no parent table behind it
+        field(70; "Entry Name"; Text[100]) {
+            ToolTip = 'Contains the name under which the dictionary is written in the archive manifest.', Comment = 'Contient le nom sous lequel le dictionnaire est inscrit dans le manifeste de l''archive.';
+        } // archive entry, as written in carc.json
+        field(80; "Compression Mode"; Enum "TOO Compression Algo.") {
+            ToolTip = 'Specifies the compression algorithm of the archive entry holding the dictionary; the data itself is stored decompressed.', Comment = 'Spécifie l''algorithme de compression de l''entrée d''archive qui contient le dictionnaire ; les données elles-mêmes sont stockées décompressées.';
+        } // of the archive entry ; Data itself is always stored decompressed
+        field(100; Data; Blob) {
+            ToolTip = 'Contains the decompressed content of the dictionary, which lists the primary key values of the parent table.', Comment = 'Contient le contenu décompressé du dictionnaire, qui liste les valeurs de clé primaire de la table parente.'; Compressed = false;
+        } // CARC dictionary content (CARC.md §7), decompressed
     }
 
     keys
@@ -35,19 +65,36 @@ table 51020 "TOO Pipou Archive Dict."
     }
 
     var
-        OptSetLoaded: Boolean;
-        // Shared option set, cached on the record instance : the export and import codeunits hold this record as a
-        // global for the whole thread, so every enum of the archive is read from SQL once per thread instead of once
-        // per distinct enum per table. Whole thing is a few KB.
-        OptSetOrdinals: Dictionary of [Integer, List of [Integer]]; // option id -> real member ordinals
-        OptSetArchiveID: Guid;
-        OptionNamePrefixTok: Label 'opt$', Locked = true;       // "Dictionary File Name" of an option column : opt$<option id>
-        OptionSetFileNameTok: Label 'optionset', Locked = true; // the one shared option dictionary blob of an archive
+        Codec: Codeunit "TOO CARC Codec";
 
     #region Naming
+    /// <summary>Archive entry of the dictionary (CARC.md §1.1) : ASCII only, the name keeps letters, digits, '.', '-', '_'.</summary>
     procedure ArchiveEntryName(): Text
+    var
+        C: Char;
+        I: Integer;
+        Name: Text;
     begin
-        exit('dict/' + Rec."File Name" + '.bin');
+        for I := 1 to StrLen(Rec."File Name") do begin
+            C := Rec."File Name"[I];
+            if ((C >= 'a') and (C <= 'z')) or ((C >= 'A') and (C <= 'Z')) or ((C >= '0') and (C <= '9')) or (C in ['.', '-', '_']) then
+                Name += Format(C)
+            else
+                Name += '_';
+        end;
+        exit('dicts/' + Name + '.bin');
+    end;
+
+    /// <summary>Companies of the archive (CARC entities), entity order : every dictionary is the union over them.</summary>
+    procedure EntityCompanies(ArchiveID: Guid) Companies: List of [Text]
+    var
+        Entity: Record "TOO Pipou Archive Entity";
+    begin
+        Entity.SetRange("Archive ID", ArchiveID);
+        if Entity.FindSet() then
+            repeat
+                Companies.Add(Entity."Company Name");
+            until Entity.Next() = 0;
     end;
 
     local procedure SanitizeName(Name: Text): Text
@@ -61,6 +108,12 @@ table 51020 "TOO Pipou Archive Dict."
 
     #region Eligibility + Flag
     procedure DetectDictionariesFields(var Archive: Record "TOO Pipou Archive")
+    begin
+        // AL export engine : byte indexed dictionaries only, see the row cap in pass 2a
+        DetectDictionariesFields(Archive, 253);
+    end;
+
+    procedure DetectDictionariesFields(var Archive: Record "TOO Pipou Archive"; MaxSourceRows: Integer)
     var
         Dict: Record "TOO Pipou Archive Dict.";
         ArchField: Record "TOO Pipou Archive Fields";
@@ -80,6 +133,7 @@ table 51020 "TOO Pipou Archive Dict."
         ChildRows: Dictionary of [Text, Integer];      // target key -> N, child rows referencing it
         ChildThreads: Dictionary of [Text, Text];      // target key -> ',1,3,' set of exporting threads
         DictNameByTarget: Dictionary of [Text, Text];  // target key -> dictionary file name, built targets only
+        IndexSizeByName: Dictionary of [Text, Integer]; // dictionary file name -> bytes per ordinal (1 or 4)
         TargetFieldName: Dictionary of [Text, Text];   // target key -> parent field name, for the dictionary file name
         ChildTableID: Integer;
         D: Integer;
@@ -97,9 +151,9 @@ table 51020 "TOO Pipou Archive Dict."
         TargetKeyTxt: Text;
         ThreadMarks: Text;
     begin
-        ColStoreEnabled := Archive."Enable Columns Transcoding";
-        if not ColStoreEnabled then
-            exit;
+        // CARC chunks are always column stored. "Enable Columns Transcoding" only drives the column codecs of the
+        // export (varint, delta, front, tabledict, sameAs) : dictionaries have their own flag.
+        ColStoreEnabled := true;
 
         // Table metadata cached up front : the passes below need row counts and thread numbers for tables they
         // never position on, and one lookup per candidate field against SQL is what made this slow.
@@ -117,7 +171,7 @@ table 51020 "TOO Pipou Archive Dict."
         // One scan of the whole archive field set instead of one filtered scan per table, against relation metadata
         // that was read in a single pass.
         ArchField.SetRange("Archive ID", Archive."Archive ID");
-        ArchField.SetFilter("Field Type", '%1|%2|%3|%4|%5|%6|%7|%8', ArchField."Field Type"::Code, ArchField."Field Type"::Text, ArchField."Field Type"::Option, ArchField."Field Type"::Integer, ArchField."Field Type"::Date, ArchField."Field Type"::Time, ArchField."Field Type"::DateTime, ArchField."Field Type"::GUID);
+        ArchField.SetFilter("Field Type", '%1|%2', ArchField."Field Type"::Code, ArchField."Field Type"::Text);
         ArchField.SetLoadFields("Table ID", "Field ID");
         if ArchField.FindSet() then
             repeat
@@ -163,9 +217,10 @@ table 51020 "TOO Pipou Archive Dict."
 
             // Parent row count above which no dictionary is planned. The ordinal is a single byte : 255 is the sentinel
             // (literal follows inline), 0 is blank, so 254 addressable entries. The synthetic entries add at most one,
-            // hence 253 source rows. A wider ordinal was measured to cost more than it saves, and capping here removes
-            // the whole size budget and the width plumbing : a dictionary is at most 254 values, always byte indexed.
-            if (D > 0) and (D <= 253) and (T > 0) and (N >= 1.5 * T * D) then begin
+            // hence 253 source rows. In AL a wider ordinal was measured to cost more than it saves : the AL engine
+            // passes 253 and every dictionary stays byte indexed. The native engine builds its dictionaries in SQL
+            // and indexes them on 4 bytes above 253 rows, so it passes a far higher cap (MaxSourceRows).
+            if (D > 0) and (D <= MaxSourceRows) and (T > 0) and (N >= 1.86 * T * D) then begin
                 PassParent.Add(ParentID);
                 PassField.Add(TargetFieldNo);
             end;
@@ -187,6 +242,10 @@ table 51020 "TOO Pipou Archive Dict."
                 PlanDictionary(Archive, ParentID, TargetFieldNo, CopyStr(DictName, 1, 70),
                                 ParentPKCount.Get(ParentID) > 1, BuildingThreadOf(TableThread, ParentID));
                 DictNameByTarget.Set(TargetKeyTxt, DictName);
+                if TableRows.Get(ParentID) <= 253 then
+                    IndexSizeByName.Set(DictName, 1)
+                else
+                    IndexSizeByName.Set(DictName, 4);
                 if not ParentTable."Is Dictionary Source" then begin
                     ParentTable."Is Dictionary Source" := true;
                     ParentTable.Modify();
@@ -249,6 +308,7 @@ table 51020 "TOO Pipou Archive Dict."
                 if FlagDictName.Get(FldKey, DictName) then begin
                     ArchField."Use Dictionary" := true;
                     ArchField."Dictionary File Name" := CopyStr(DictName, 1, 70);
+                    ArchField."Dict Index Size" := IndexSizeByName.Get(DictName);
                     ArchField.Modify();
                 end;
             until ArchField.Next() = 0;
@@ -287,8 +347,7 @@ table 51020 "TOO Pipou Archive Dict."
     var
         Rows: Integer;
     begin
-        // Same condition as "TOO Pipou Export Data".ExportTableData : row oriented files are below 100 records,
-        // where neither the size nor the read gain is worth a branch per cell.
+        // Below 100 records neither the size nor the read gain is worth a dictionary
         if not ColStoreEnabled then
             exit(false);
         if not TableRows.Get(TableID, Rows) then
@@ -385,6 +444,7 @@ table 51020 "TOO Pipou Archive Dict."
     var
         Currency: Record Currency;
         GLSetup: Record "General Ledger Setup";
+        CompanyName: Text;
     begin
         // Add here any value a child column legitimately holds while having no row in the parent table.
         // Must stay deterministic : a dictionary can be rebuilt by any thread that finds it unbuilt, and the two
@@ -392,16 +452,16 @@ table 51020 "TOO Pipou Archive Dict."
         if ParentTableID <> Database::Currency then
             exit;
         // The local currency has no Currency record, but entries store its code literally
-        // (Credit Transfer Entry."Currency Code" is almost entirely LCY).
-        GLSetup.ChangeCompany(Archive."Exported From Company");
-        if not GLSetup.Get() then
-            exit;
-        if GLSetup."LCY Code" = '' then
-            exit;
-        Currency.ChangeCompany(Archive."Exported From Company");
-        if Currency.Get(GLSetup."LCY Code") then
-            exit; // set up as a real currency here, it already has its own ordinal
-        Values.Add(GLSetup."LCY Code");
+        // (Credit Transfer Entry."Currency Code" is almost entirely LCY). One per company of the archive.
+        foreach CompanyName in EntityCompanies(Archive."Archive ID") do begin
+            GLSetup.ChangeCompany(CompanyName);
+            Currency.ChangeCompany(CompanyName);
+            if GLSetup.Get() then
+                if GLSetup."LCY Code" <> '' then
+                    if not Currency.Get(GLSetup."LCY Code") then // set up as a real currency here : already an entry
+                        if not Values.Contains(GLSetup."LCY Code") then
+                            Values.Add(GLSetup."LCY Code");
+        end;
     end;
 
     #region BuildDict
@@ -508,6 +568,8 @@ table 51020 "TOO Pipou Archive Dict."
         Cnt: Integer;
         I: Integer;
         Values: List of [List of [Text]];
+        Companies: List of [Text];
+        CompanyName: Text;
         Value: Text;
     begin
         // All the dictionaries of one parent are filled by a single pass over it : a parent referenced through
@@ -517,31 +579,37 @@ table 51020 "TOO Pipou Archive Dict."
         Cnt := FieldNos.Count();
         if Cnt > ArrayLen(FldRefArr) then
             Cnt := ArrayLen(FldRefArr);
-
-        ParentRef.Open(ParentTableID, false, Archive."Exported From Company");
-        ParentRef.ReadIsolation := ParentRef.ReadIsolation::ReadUncommitted;
-        for I := 1 to Cnt do begin
-            ParentRef.AddLoadFields(FieldNos.Get(I));
-            FldRefArr[I] := ParentRef.Field(FieldNos.Get(I));
+        for I := 1 to Cnt do
             Values.Add(NewValueList()); // fresh instance : AL collections are reference types, a reused variable
-        end;                            // would have every list entry point at the same one
+                                        // would have every list entry point at the same one
 
-        // Primary key order : that order is the contract between export and import, both derive it from this stream
-        if ParentRef.FindSet(false) then
-            repeat
-                for I := 1 to Cnt do begin
-                    Value := FldRefArr[I].Value;
-                    // A primary key column that is not the whole key repeats : the dictionary only needs the
-                    // distinct values, the ordinals still come out of the stream on both sides. Linear Contains
-                    // rather than a seen-set : at most 253 rows against at most 254 entries.
-                    if NeedDedup then begin
-                        if (Value <> '') and not Values.Get(I).Contains(Value) then
+        // Union over the companies of the archive, entity order : a value met again in the next company is kept once
+        Companies := EntityCompanies(Archive."Archive ID");
+        if Companies.Count() > 1 then
+            NeedDedup := true;
+        foreach CompanyName in Companies do begin
+            ParentRef.Open(ParentTableID, false, CompanyName);
+            ParentRef.ReadIsolation := ParentRef.ReadIsolation::ReadUncommitted;
+            for I := 1 to Cnt do begin
+                ParentRef.AddLoadFields(FieldNos.Get(I));
+                FldRefArr[I] := ParentRef.Field(FieldNos.Get(I));
+            end;
+            // Primary key order : that order is the contract between export and import, both derive it from this stream
+            if ParentRef.FindSet(false) then
+                repeat
+                    for I := 1 to Cnt do begin
+                        Value := FldRefArr[I].Value;
+                        // A primary key column that is not the whole key repeats : the dictionary only needs the
+                        // distinct values. Linear Contains rather than a seen-set : a parent is capped at 253 rows.
+                        if NeedDedup then begin
+                            if (Value <> '') and not Values.Get(I).Contains(Value) then
+                                Values.Get(I).Add(Value);
+                        end else
                             Values.Get(I).Add(Value);
-                    end else
-                        Values.Get(I).Add(Value);
-                end;
-            until ParentRef.Next() = 0;
-        ParentRef.Close();
+                    end;
+                until ParentRef.Next() = 0;
+            ParentRef.Close();
+        end;
 
         TotalEntries := WriteDictionaries(Archive, ParentTableID, FileNames, Values);
     end;
@@ -585,15 +653,17 @@ table 51020 "TOO Pipou Archive Dict."
             ValuesOne := Values.Get(I);
             Dict.Get(Archive."Archive ID", CopyStr(FileNames.Get(I), 1, 70));
             if ValuesOne.Count() > 0 then begin
+                foreach Value in Synthetic do
+                    if not ValuesOne.Contains(Value) then
+                        ValuesOne.Add(Value);
+                // CARC text dictionary (CARC.md §7) : code k = entry k, in primary key order then the synthetic ones
+                Dict.Data.CreateOutStream(OutStr, TextEncoding::UTF8);
+                Codec.WriteTextDict(OutStr, ValuesOne);
+                EntryCount := ValuesOne.Count();
+            end else begin
+                // Count 0 still stored (CARC.md §7) : a 0 byte entry breaks readers that expect the count
                 Dict.Data.CreateOutStream(OutStr);
-                foreach Value in ValuesOne do begin
-                    OutStr.Write(Value); // same text framing as the column streams
-                    EntryCount += 1;
-                end;
-                foreach Value in Synthetic do begin
-                    OutStr.Write(Value);
-                    EntryCount += 1;
-                end;
+                Codec.WriteUVarint(OutStr, 0);
             end;
             // ponytail: a dictionary that came out empty (its parent was emptied between the plan and the build)
             // stays at 0 entry instead of unflagging its columns, every cell then falls back on the inline literal.
@@ -631,228 +701,6 @@ table 51020 "TOO Pipou Archive Dict."
     end;
     #endregion
 
-    #region Option dictionaries
-    procedure DetectOptionDictionaries(var Archive: Record "TOO Pipou Archive")
-    var
-        ArchField: Record "TOO Pipou Archive Fields";
-        ArchTable: Record "TOO Pipou Archive Tables";
-        RecRef: RecordRef;
-        FldRef: FieldRef;
-        RecRefOpen: Boolean;
-        OrdinalsByID: Dictionary of [Integer, List of [Integer]]; // option id -> its member ordinals, written out at the end
-        IDBySignature: Dictionary of [Text, Integer]; // member ordinals -> option id, one entry per distinct enum
-        CurTableID: Integer;
-        DictCount: Integer;
-        J: Integer;
-        MemberCount: Integer;
-        OptionID: Integer;
-        Ordinals: array[255] of Integer;
-        Rows: Integer;
-        Members: List of [Integer];
-        Signature: Text;
-    begin
-        // Option ordinal packing : a member ordinal is written as an Integer although almost every enum of a
-        // database holds a handful of values. The dictionary maps a dense 0 based byte back to the real ordinal,
-        // which an Enum is free to declare anywhere (the Dataverse mirrored ones sit around 141'030'000, so the
-        // dense index cannot simply be the ordinal, nor the ordinal minus a base : they all keep a value(0)).
-        // Pure metadata, no table is read to build it : published straight away, and no thread ever waits for one.
-        if not Archive."Enable Columns Transcoding" then
-            exit;
-
-        ArchField.SetRange("Archive ID", Archive."Archive ID");
-        ArchField.SetRange("Field Type", ArchField."Field Type"::Option);
-        if not ArchField.FindSet(true) then
-            exit;
-        repeat
-            // Primary key order groups the archive fields per table : the record reference of a table is opened once
-            if ArchField."Table ID" <> CurTableID then begin
-                CurTableID := ArchField."Table ID";
-                Rows := 0;
-                if RecRefOpen then begin
-                    RecRef.Close();
-                    RecRefOpen := false;
-                end;
-                // Column oriented files only : below 100 records ExportTableData writes row oriented streams,
-                // where neither the size nor the read gain is worth a branch per cell.
-                if ArchTable.Get(Archive."Archive ID", CurTableID) then
-                    if ArchTable."No. of Records" > 100 then begin
-                        Rows := ArchTable."No. of Records";
-                        RecRef.Open(CurTableID, false, Archive."Exported From Company");
-                        RecRefOpen := true;
-                    end;
-            end;
-            if Rows > 0 then begin
-                FldRef := RecRef.Field(ArchField."Field ID");
-                // No member count on FieldRef : the member list is the only way in, and its position is the
-                // 1 based index GetEnumValueOrdinal takes.
-                MemberCount := CountOptionMembers(FldRef.OptionMembers);
-                // 255 is the sentinel byte, so 255 addressable members (dense 0..254). The ordinal list travels in
-                // the archive and is loaded by every import thread : a table with barely more rows than the enum
-                // has members would pay more for the dictionary than the three bytes per cell it saves.
-                if (MemberCount > 0) and (MemberCount <= 255) and (Rows >= MemberCount * 3) then begin
-                    Signature := '';
-                    for J := 1 to MemberCount do begin
-                        Ordinals[J] := FldRef.GetEnumValueOrdinal(J);
-                        Signature += Format(Ordinals[J]) + ',';
-                    end;
-                    // One entry per distinct enum : the same enum typed on forty tables ships once and is read once
-                    // per thread, instead of forty near identical blobs.
-                    if not IDBySignature.Get(Signature, OptionID) then begin
-                        DictCount += 1;
-                        // Numbered rather than named after the column : a shared option map belongs to no single
-                        // column anyway, and the number is what addresses it inside the shared blob.
-                        OptionID := DictCount;
-                        Members := NewIntList();
-                        for J := 1 to MemberCount do
-                            Members.Add(Ordinals[J]);
-                        OrdinalsByID.Set(OptionID, Members);
-                        IDBySignature.Set(Signature, OptionID);
-                    end;
-                    ArchField."Use Dictionary" := true;
-                    ArchField."Dictionary File Name" := CopyStr(OptionNamePrefixTok + Format(OptionID), 1, 70);
-                    ArchField.Modify();
-                end;
-            end;
-        until ArchField.Next() = 0;
-        if RecRefOpen then
-            RecRef.Close();
-
-        WriteOptionSet(Archive."Archive ID", OrdinalsByID);
-    end;
-
-    local procedure WriteOptionSet(ArchiveID: Guid; var OrdinalsByID: Dictionary of [Integer, List of [Integer]])
-    var
-        Dict: Record "TOO Pipou Archive Dict.";
-        OptionID: Integer;
-        Ordinal: Integer;
-        Members: List of [Integer];
-        OutStr: OutStream;
-    begin
-        // One blob for every enum of the archive rather than one per enum : the whole thing stays below ~10 KB, and
-        // an export or import thread reads a single row instead of one per distinct enum it meets.
-        // Format, plain Integer serie : option count, then per option its id, its member count and its ordinals.
-        if OrdinalsByID.Count() = 0 then
-            exit;
-        Dict.Init();
-        Dict."Archive ID" := ArchiveID;
-        Dict."File Name" := CopyStr(OptionSetFileNameTok, 1, MaxStrLen(Dict."File Name"));
-        Dict."Entry Count" := OrdinalsByID.Count();
-        Dict."Option Map" := true; // no parent table behind it : the row count guard must skip it
-        Dict."Built At" := CurrentDateTime; // metadata only : readable at once, nothing to wait for
-        Dict.Used := true; // shipped as soon as one column encodes against it, it is a few KB for the whole archive
-        Dict.Insert();
-        Dict.Data.CreateOutStream(OutStr);
-        OutStr.Write(Dict."Entry Count");
-        foreach OptionID in OrdinalsByID.Keys() do begin
-            Members := OrdinalsByID.Get(OptionID);
-            OutStr.Write(OptionID);
-            Ordinal := Members.Count();
-            OutStr.Write(Ordinal);
-            foreach Ordinal in Members do
-                OutStr.Write(Ordinal);
-        end;
-        Dict.Modify();
-    end;
-
-    local procedure NewIntList(): List of [Integer]
-    begin
-    end;
-
-    local procedure CountOptionMembers(Members: Text) Count: Integer
-    var
-        InQuotes: Boolean;
-        C: Char;
-        J: Integer;
-    begin
-        // A member name holding a space or a comma is double quoted in OptionMembers ("Closed Out"), so a plain
-        // Split(',') over counts those and GetEnumValueOrdinal would then be called past the last member.
-        if Members = '' then
-            exit(0);
-        Count := 1;
-        for J := 1 to StrLen(Members) do begin
-            C := Members[J];
-            if C = '"' then
-                InQuotes := not InQuotes
-            else
-                if (C = ',') and not InQuotes then
-                    Count += 1;
-        end;
-    end;
-
-    procedure LoadOptionOrdinals(ArchiveID: Guid; FileName: Text[70]; var Ordinals: array[255] of Integer) MemberCount: Integer
-    var
-        J: Integer;
-        OptionID: Integer;
-        Members: List of [Integer];
-    begin
-        // Dense index -> real ordinal, and both sides read the same array : the import indexes it directly, the
-        // export scans it. A flat array rather than a List or a hashtable because the export scan is inlined in the
-        // record loop, where crossing the interop boundary once per cell costs more than walking a handful of members.
-        LoadOptionSet(ArchiveID); // one SQL read per thread, whatever the number of enums the archive carries
-        if not Evaluate(OptionID, FileName.Replace(OptionNamePrefixTok, '')) then
-            exit(0);
-        if not OptSetOrdinals.Get(OptionID, Members) then
-            exit(LoadLegacyOptionOrdinals(ArchiveID, FileName, Ordinals)); // archive written before the shared option set
-        MemberCount := Members.Count();
-        if MemberCount > ArrayLen(Ordinals) then
-            MemberCount := ArrayLen(Ordinals);
-        for J := 1 to MemberCount do
-            Ordinals[J] := Members.Get(J);
-    end;
-
-    local procedure LoadOptionSet(ArchiveID: Guid)
-    var
-        Dict: Record "TOO Pipou Archive Dict.";
-        InStr: InStream;
-        J: Integer;
-        MemberCount: Integer;
-        N: Integer;
-        OptionCount: Integer;
-        OptionID: Integer;
-        Ordinal: Integer;
-        Members: List of [Integer];
-    begin
-        if OptSetLoaded and (OptSetArchiveID = ArchiveID) then
-            exit;
-        Clear(OptSetOrdinals);
-        OptSetLoaded := true;
-        OptSetArchiveID := ArchiveID;
-        Dict.SetAutoCalcFields(Data); // faster than CalcFields : 1 SQL round trip saved
-        if not Dict.Get(ArchiveID, CopyStr(OptionSetFileNameTok, 1, MaxStrLen(Dict."File Name"))) then
-            exit; // no option column in this archive, or an archive written before the shared option set
-        Dict.Data.CreateInStream(InStr);
-        InStr.Read(OptionCount);
-        for N := 1 to OptionCount do begin
-            InStr.Read(OptionID);
-            InStr.Read(MemberCount);
-            Members := NewIntList();
-            for J := 1 to MemberCount do begin
-                InStr.Read(Ordinal);
-                Members.Add(Ordinal);
-            end;
-            OptSetOrdinals.Set(OptionID, Members);
-        end;
-    end;
-
-    local procedure LoadLegacyOptionOrdinals(ArchiveID: Guid; FileName: Text[70]; var Ordinals: array[255] of Integer) MemberCount: Integer
-    var
-        Dict: Record "TOO Pipou Archive Dict.";
-        InStr: InStream;
-        J: Integer;
-    begin
-        // One blob per enum : how archives were written before the single option set file
-        Dict.SetAutoCalcFields(Data);
-        if not Dict.Get(ArchiveID, FileName) then
-            exit(0); // dropped from the archive : no column ever encoded against it
-        Dict.Data.CreateInStream(InStr);
-        MemberCount := Dict."Entry Count";
-        if MemberCount > ArrayLen(Ordinals) then
-            MemberCount := ArrayLen(Ordinals);
-        for J := 1 to MemberCount do
-            InStr.Read(Ordinals[J]);
-    end;
-    #endregion
-
     procedure MarkUsed(ArchiveID: Guid; FileName: Text[70])
     var
         Dict: Record "TOO Pipou Archive Dict.";
@@ -878,6 +726,7 @@ table 51020 "TOO Pipou Archive Dict."
         Dict: Record "TOO Pipou Archive Dict.";
         InStr: InStream;
         Ordinal: Integer;
+        Values: List of [Text];
         Value: Text;
     begin
         // One hashtable per parent, returned as a fresh instance so the caller can hold several of them in a list.
@@ -886,10 +735,11 @@ table 51020 "TOO Pipou Archive Dict."
         ResolveDictionary(Archive, FileName, ThreadNo);
         Dict.SetAutoCalcFields(Data); // faster than calcfield : 1 SQL round trip saved
         if not Dict.Get(Archive."Archive ID", FileName) then
-            exit; // never planned : every cell of the column falls back on the inline literal
-        Dict.Data.CreateInStream(InStr);
-        for Ordinal := 1 to Dict."Entry Count" do begin
-            InStr.Read(Value);
+            exit; // never planned : every cell of the column is an escape
+        Dict.Data.CreateInStream(InStr); // raw : ReadTextDict decodes the UTF-8 itself
+        Codec.ReadTextDict(InStr, Values);
+        foreach Value in Values do begin
+            Ordinal += 1;
             CodeToOrdinal.Set(Value, Ordinal);
         end;
     end;
@@ -923,23 +773,32 @@ table 51020 "TOO Pipou Archive Dict."
         PublishPendingDictionaries(Archive, Dict."Table No.");
     end;
 
+
     procedure LoadImportDictionary(ArchiveID: Guid; FileName: Text[70]; var FlatValues: List of [Text]) BaseOffset: Integer
     var
         Dict: Record "TOO Pipou Archive Dict.";
         InStr: InStream;
-        Ordinal: Integer;
-        Value: Text;
     begin
-        // Read by ordinal is a direct index : a flat List with a per parent base offset gives one List.Get per cell,
-        // no hashing at all. All parents touched by the thread share the list.
-        Dict.SetAutoCalcFields(Data);// faster then CalcFields : only one sql roundtrip
+        // Read by code is a direct index : a flat List with a per dictionary base offset gives one List.Get per cell,
+        // no hashing at all. All dictionaries touched by the thread share the list.
+        Dict.SetAutoCalcFields(Data); // faster then CalcFields : only one sql roundtrip
+        Dict.Get(ArchiveID, FileName);
+        Dict.Data.CreateInStream(InStr); // raw : ReadTextDict decodes the UTF-8 itself
+        BaseOffset := FlatValues.Count();
+        Codec.ReadTextDict(InStr, FlatValues);
+    end;
+
+    /// <summary>i32 archive dictionary (option map) into a flat list : code k = FlatValues.Get(BaseOffset + k).</summary>
+    procedure LoadImportIntDictionary(ArchiveID: Guid; FileName: Text[70]; var FlatValues: List of [Integer]) BaseOffset: Integer
+    var
+        Dict: Record "TOO Pipou Archive Dict.";
+        InStr: InStream;
+    begin
+        Dict.SetAutoCalcFields(Data);
         Dict.Get(ArchiveID, FileName);
         Dict.Data.CreateInStream(InStr);
         BaseOffset := FlatValues.Count();
-        for Ordinal := 1 to Dict."Entry Count" do begin
-            InStr.Read(Value);
-            FlatValues.Add(Value);
-        end;
+        Codec.ReadIntDict(InStr, FlatValues);
     end;
     #endregion
 }

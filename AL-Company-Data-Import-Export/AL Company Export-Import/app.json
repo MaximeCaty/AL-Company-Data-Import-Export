@@ -2,9 +2,9 @@
   "id": "201ed8e4-6893-4a58-a79c-42e072139566",
   "name": "AL Company Import-Export",
   "publisher": "Maxime Caty",
-  "version": "2.0.0.0",
-  "brief": "Offer company data import-export, with table selection, schema matching and optimised archive format.",
-  "description": "Offer company data import-export, with table selection, schema matching and optimised archive format.",
+  "version": "3.0.0.0",
+  "brief": "Offer company data import-export, with table selection, schema matching and optimised archive format. Does not support archive created with older version.",
+  "description": "Offer company data import-export, with table selection, schema matching and optimised archive format. Does not support archive created with older version.",
   "privacyStatement": "",
   "EULA": "",
   "help": "https://github.com/MaximeCaty/AL-Company-Data-Import-Export",
@@ -12,12 +12,12 @@
   "logo": "",
   "dependencies": [],
   "screenshots": [],
-  "platform": "23.0.0.0",
-  "application": "23.0.0.0",
+  "platform": "27.0.0.0",
+  "application": "27.0.0.0",
   "idRanges": [
     {
       "from": 51000,
-      "to": 51100
+      "to": 51199
     }
   ],
   "resourceExposurePolicy": {
@@ -25,7 +25,7 @@
     "allowDownloadingSource": true,
     "includeSourceInSymbolFile": true
   },
-  "runtime": "11.0",
+  "runtime": "16.0",
   "features": [
     "NoImplicitWith",
     "TranslationFile"

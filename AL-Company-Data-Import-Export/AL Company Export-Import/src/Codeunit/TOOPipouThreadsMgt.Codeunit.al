@@ -94,11 +94,20 @@ codeunit 51015 "TOO Pipou Threads Mgt."
         ArchiveFiles: Record "TOO Pipou Archive Files";
         ArchiveTables: Record "TOO Pipou Archive Tables";
         Threads: Record "TOO Pipou Thread";
-        FieldCount: Dictionary of [Integer, Integer];
+        ImportData: Codeunit "TOO Pipou Import Data"; // one instance for the whole split (EntityRowCount)
         I: Integer;
         MinThread: Integer;
         ThreadTotalRecSize: array[6] of Integer;
+        ThreadTotalWeight: array[6] of BigInteger;
+        ThreadTotalCost: array[6] of BigInteger;
+        Weight: BigInteger;
+        Rows: Integer;
+        RowWeight: Integer;
+        RowFixedCost: Integer;
+        KeyWeightCache: Dictionary of [Integer, Integer];
+        PerCompany: Dictionary of [Integer, Boolean];
         ThreadWeight: array[6] of Integer;
+        NoMetadataErr: Label 'The archive "%1" holds no table metadata.', Comment = 'L''archive "%1" ne contient aucune métadonnée de table.';
     begin
         // Create thread information record and split table range across threads
         Threads.DeleteAll();
@@ -114,17 +123,31 @@ codeunit 51015 "TOO Pipou Threads Mgt."
         // Exclude itself
         ArchiveFiles.SetFilter("Table ID", '<>%1&<>%2&<>%3&<>%4&<>%5&<>%6', Database::"TOO Pipou Archive", Database::"TOO Pipou Archive Fields", Database::"TOO Pipou Archive Tables", Database::"TOO Pipou Archive Files", Database::"TOO Pipou Thread", Database::"TOO Temp Blob");
 
+        RowFixedCost := ArchiveRowFixedCost(Archive."Archive ID");
         if Archive."Number of Threads" = 1 then begin
             ArchiveFiles.ModifyAll("Affected Thread", 1);
             // Verify metadata exists
             ArchiveTables.SetRange("Archive ID", Archive."Archive ID");
-            ArchiveTables.FindLast();
+            if ArchiveTables.IsEmpty() then
+                Error(NoMetadataErr, Archive."Archive Name");
+            // Weight to process (progress measure of the AL import)
+            ArchiveFiles.SetLoadFields("Table ID", "Number Of Recs", "Entity Runs", "Uncompressed Length");
+            if ArchiveFiles.FindSet() then
+                repeat
+                    Rows := EntityRows(Archive, ArchiveFiles, PerCompany, ImportData);
+                    RowWeight := ChunkRowWeight(ArchiveFiles."Uncompressed Length", ArchiveFiles."Number Of Recs");
+                    ThreadTotalWeight[1] += ChunkWeight(Rows, RowWeight);
+                    ThreadTotalCost[1] += ChunkWeight(Rows, ChunkRowCost(RowWeight, RowFixedCost, TableKeyWeight(Archive."Archive ID", ArchiveFiles."Table ID", KeyWeightCache)));
+                until ArchiveFiles.Next() = 0;
+            ArchiveFiles.SetLoadFields();
             // Create single thread
             Threads.Init();
             Threads."Thread No." := 1;
             Threads."Archive ID" := Archive."Archive ID";
             Threads."Archive Name" := Archive."Archive Name";
             Threads."Total Rec. To Process" := Archive."Total Records";
+            Threads."Weight To Process" := ThreadTotalWeight[1];
+            Threads."Cost To Process" := ThreadTotalCost[1];
             Threads.Insert();
         end else begin
             // Multiple thread
@@ -140,26 +163,36 @@ codeunit 51015 "TOO Pipou Threads Mgt."
                 Threads.Insert();
             end;
 
-            // Weight the chunks by number of values (records * fields of their table) instead of record count :
-            // a chunk of a 300 fields table costs way more to decode and insert than a chunk of a 10 fields one.
-            BuildFieldCountPerTable(Archive."Archive ID", FieldCount);
-
             // Split per chunk, not per table : a single huge table used to pin one thread while the others idled.
             // Several threads on one table is safe : truncate and index disabling are lock-guarded and done once
             // (see "PreImport Truncated" / "Indexes Disabled" in "TOO Pipou Import Data"), the index rebuild waits
             // for the "Import Completed" flowfield, and the bulk insert drops TABLOCK for row locks when the table
             // is fed by several threads (see TableImportedByMultipleThreads) - measured faster than the table lock.
+            // A split per table was tried for the AL import (2026-11-27) : no measurable effect, not kept.
             // Chunks sorted by decreasing uncompressed size (existing SizeSort key, SQL does the sorting) so the
             // greedy split places the heavy chunks first (LPT).
             ArchiveFiles.SetCurrentKey("Archive ID", "Uncompressed Length");
             ArchiveFiles.SetAscending("Uncompressed Length", false);
+            ArchiveFiles.SetAutoCalcFields("Matched Table ID");
             if ArchiveFiles.FindSet(true) then
                 repeat
-                    MinThread := LightestThread(ThreadWeight, Archive."Number of Threads");
+                    // System tables (users, access control...) all on one thread : users are imported first and their
+                    // security ID map, kept in the session, is applied to the tables keyed by user
+                    if ArchiveFiles."Matched Table ID" >= 2000000000 then
+                        MinThread := 1
+                    else
+                        MinThread := LightestThread(ThreadWeight, Archive."Number of Threads");
                     ArchiveFiles."Affected Thread" := MinThread;
                     ArchiveFiles.Modify();
-                    ThreadWeight[MinThread] += ComputeWeight(ArchiveFiles."Number Of Recs", ArchiveFiles."Table ID", FieldCount); // balancing measure
-                    ThreadTotalRecSize[MinThread] += ArchiveFiles."Number Of Recs"; // UI progress stays counted in records
+                    // Rows of the imported company : their bytes are the progress measure, their time cost (bytes, fixed
+                    // cost per row, keys of the table) the measure of the balancing and of the remaining duration
+                    Rows := EntityRows(Archive, ArchiveFiles, PerCompany, ImportData);
+                    RowWeight := ChunkRowWeight(ArchiveFiles."Uncompressed Length", ArchiveFiles."Number Of Recs");
+                    Weight := ChunkWeight(Rows, ChunkRowCost(RowWeight, RowFixedCost, TableKeyWeight(Archive."Archive ID", ArchiveFiles."Table ID", KeyWeightCache)));
+                    ThreadWeight[MinThread] += Weight div 1024 + 1; // in KB, a tiny chunk never weighs 0
+                    ThreadTotalRecSize[MinThread] += ArchiveFiles."Number Of Recs";
+                    ThreadTotalWeight[MinThread] += ChunkWeight(Rows, RowWeight);
+                    ThreadTotalCost[MinThread] += Weight;
                 until ArchiveFiles.Next() = 0;
 
             // Update threads Size
@@ -167,6 +200,8 @@ codeunit 51015 "TOO Pipou Threads Mgt."
             if Threads.FindSet(true) then
                 repeat
                     Threads."Total Rec. To Process" := ThreadTotalRecSize[Threads."Thread No."];
+                    Threads."Weight To Process" := ThreadTotalWeight[Threads."Thread No."];
+                    Threads."Cost To Process" := ThreadTotalCost[Threads."Thread No."];
                     Threads.Modify();
                 until Threads.Next() = 0;
         end;
@@ -189,6 +224,160 @@ codeunit 51015 "TOO Pipou Threads Mgt."
             end;
     end;
 
+    /// <summary>Rows of the chunk the import will insert : those of the imported company (all of them for a shared table).</summary>
+    local procedure EntityRows(var Archive: Record "TOO Pipou Archive"; var ArchiveFiles: Record "TOO Pipou Archive Files"; var PerCompany: Dictionary of [Integer, Boolean]; var ImportData: Codeunit "TOO Pipou Import Data"): Integer
+    var
+        ArchiveTables: Record "TOO Pipou Archive Tables";
+        IsPerCompany: Boolean;
+    begin
+        if not PerCompany.Get(ArchiveFiles."Table ID", IsPerCompany) then begin
+            ArchiveTables.SetLoadFields(DataPerCompany);
+            if ArchiveTables.Get(ArchiveFiles."Archive ID", ArchiveFiles."Table ID") then
+                IsPerCompany := ArchiveTables.DataPerCompany;
+            PerCompany.Set(ArchiveFiles."Table ID", IsPerCompany);
+        end;
+        exit(ImportData.EntityRowCount(ArchiveFiles, IsPerCompany, Archive."Import Entity ID"));
+    end;
+
+    /// <summary>
+    /// Weight of one row of a chunk, the progress measure of the AL import : the bytes of the decoded chunk per row, so
+    /// that long texts and blobs weigh what they carry. From the archive metadata (rawLength, rows) : nothing else is
+    /// needed from the writer. 0 when the archive does not state the decoded size : the progress is then in records.
+    /// </summary>
+    procedure ChunkRowWeight(UncompressedLength: Integer; NoOfRecords: Integer): Integer
+    begin
+        if NoOfRecords <= 0 then
+            exit(0);
+        exit(UncompressedLength div NoOfRecords);
+    end;
+
+    /// <summary>
+    /// Weight of rows of a chunk : rows x ChunkRowWeight, in bytes. Same count on both sides : the total per thread
+    /// here, the weight done in "TOO Pipou Import Data".
+    /// </summary>
+    procedure ChunkWeight(NoOfRecords: Integer; RowWeight: Integer) Weight: BigInteger
+    begin
+        Weight := NoOfRecords;
+        Weight := Weight * RowWeight;
+    end;
+
+    /// <summary>
+    /// Time cost of one row of a chunk, in bytes of decoded chunk : its bytes (ChunkRowWeight), a fixed cost for the
+    /// insert itself (ArchiveRowFixedCost) and a small cost per secondary key of the destination table
+    /// (TableKeyWeight). Used where time is at stake (remaining duration, thread balancing), not for the displayed
+    /// progress, which stays in real bytes.
+    /// </summary>
+    procedure ChunkRowCost(RowWeight: Integer; RowFixedCost: Integer; KeyWeight: Integer): Integer
+    begin
+        exit(RowWeight + RowFixedCost + KeyWeight);
+    end;
+
+    /// <summary>
+    /// Fixed cost of a row of an archive : twice its average row in bytes, so that over the whole archive the time
+    /// cost is 2/3 record count and 1/3 bytes. Measured on the AL import : an insert costs about the same time
+    /// whatever the row carries, the bytes only come second. Same value for the split and for every import thread :
+    /// taken over all the files of the archive.
+    /// </summary>
+    procedure ArchiveRowFixedCost(ArchiveID: Guid) RowFixedCost: Integer
+    var
+        ArchiveFiles: Record "TOO Pipou Archive Files";
+        Bytes: Decimal;
+    begin
+        ArchiveFiles.ReadIsolation := ArchiveFiles.ReadIsolation::ReadUncommitted;
+        ArchiveFiles.SetRange("Archive ID", ArchiveID);
+        ArchiveFiles.CalcSums("Uncompressed Length", "Number Of Recs");
+        if (ArchiveFiles."Number Of Recs" <= 0) or (ArchiveFiles."Uncompressed Length" <= 0) then
+            exit(200); // no size in the metadata : the cost is then the record count alone
+        Bytes := ArchiveFiles."Uncompressed Length";
+        RowFixedCost := Round(2 * Bytes / ArchiveFiles."Number Of Recs", 1, '>');
+    end;
+
+    /// <summary>
+    /// Cost of the secondary keys of the destination table of an archive table, per inserted row : 20 per enabled
+    /// secondary key kept in SQL, as much again when the key holds SIFT totals (an indexed view updated on every
+    /// insert). Measured on the AL import : narrow ledger tables with many keys cost about 3 times more per insert
+    /// than wide tables with few. Kept low on purpose : a correction, not the main term. Cached per table.
+    /// </summary>
+    procedure TableKeyWeight(ArchiveID: Guid; TableID: Integer; var KeyWeightCache: Dictionary of [Integer, Integer]) KeyWeight: Integer
+    var
+        ArchiveTables: Record "TOO Pipou Archive Tables";
+        TableKey: Record "Key";
+    begin
+        if KeyWeightCache.Get(TableID, KeyWeight) then
+            exit;
+        ArchiveTables.ReadIsolation := ArchiveTables.ReadIsolation::ReadUncommitted;
+        ArchiveTables.SetLoadFields("Matched Table ID");
+        if ArchiveTables.Get(ArchiveID, TableID) then
+            if ArchiveTables."Matched Table ID" > 0 then begin
+                TableKey.SetRange(TableNo, ArchiveTables."Matched Table ID");
+                TableKey.SetFilter("No.", '>1'); // the primary key is part of the fixed cost
+                TableKey.SetRange(Enabled, true);
+                if TableKey.FindSet() then
+                    repeat
+                        if TableKey.MaintainSQLIndex then
+                            KeyWeight += 20;
+                        if TableKey.MaintainSIFTIndex and (TableKey.SumIndexFields <> '') then
+                            KeyWeight += 20;
+                    until TableKey.Next() = 0;
+            end;
+        KeyWeightCache.Set(TableID, KeyWeight);
+    end;
+
+    /// <summary>
+    /// Estimated remaining duration of a running process, all threads together. Not rated per thread : threads slow
+    /// each other down on the database, a late one speeds up once the others are done.
+    /// With a time cost (AL import : "Cost Proceed" / "Cost To Process" of the threads) : what is left at the rate of
+    /// the last 3 minutes, so that the estimate follows what the process is doing now (heavy tables, busy server)
+    /// instead of the average since the start. Samples are kept in this codeunit instance : the caller keeps the same
+    /// one from call to call. Without enough history, or without cost : elapsed time x what is left / what is done.
+    /// </summary>
+    procedure EstRemainingDuration(Elapsed: Duration; GlobalProgress: Decimal; CostDone: BigInteger; CostTotal: BigInteger) Remaining: Duration
+    var
+        Now: DateTime;
+        Span: Decimal;
+        Rate: Decimal;
+    begin
+        if CostTotal > 0 then begin
+            GlobalProgress := CostDone / CostTotal;
+            Now := CurrentDateTime();
+            // New run : restart the history
+            // (two ifs : AL evaluates both sides of an "and", Get on the empty list would throw)
+            if RateTimes.Count() > 0 then
+                if CostDone < RateCosts.Get(RateCosts.Count()) then begin
+                    Clear(RateTimes);
+                    Clear(RateCosts);
+                end;
+            // One sample every 10 s at most, 3 minutes kept
+            if RateTimes.Count() = 0 then begin
+                RateTimes.Add(Now);
+                RateCosts.Add(CostDone);
+            end else
+                if Now - RateTimes.Get(RateTimes.Count()) >= 10000 then begin
+                    RateTimes.Add(Now);
+                    RateCosts.Add(CostDone);
+                    while (RateTimes.Count() > 2) and (Now - RateTimes.Get(2) >= 180000) do begin
+                        RateTimes.RemoveAt(1);
+                        RateCosts.RemoveAt(1);
+                    end;
+                end;
+            // Rate over the window, once it spans a minute
+            Span := Now - RateTimes.Get(1);
+            if (Span >= 60000) and (CostDone > RateCosts.Get(1)) then begin
+                Rate := (CostDone - RateCosts.Get(1)) / Span; // cost per ms
+                if CostDone >= CostTotal then
+                    exit(0);
+                exit(Round((CostTotal - CostDone) / Rate + 5000, 10000, '>')); // by 10 s
+            end;
+        end;
+        if GlobalProgress <= 0 then
+            exit(0);
+        if GlobalProgress > 1 then
+            GlobalProgress := 1;
+        Remaining := Round(Elapsed * (1 - GlobalProgress) / GlobalProgress + 5000, 10000, '>'); // by 10 s
+    end;
+
+
+    /// <summary>Fields per table of the archive, masked ones left out.</summary>
     local procedure BuildFieldCountPerTable(ArchiveID: Guid; var FieldCount: Dictionary of [Integer, Integer])
     var
         ArchiveFields: Record "TOO Pipou Archive Fields";
@@ -198,7 +387,7 @@ codeunit 51015 "TOO Pipou Threads Mgt."
         Clear(FieldCount);
         ArchiveFields.ReadIsolation := ArchiveFields.ReadIsolation::ReadUncommitted;
         ArchiveFields.SetRange("Archive ID", ArchiveID);
-        ArchiveFields.SetRange("Empty In Chunks List", '');
+        ArchiveFields.SetRange(Masked, false); // never present in a chunk : costs nothing to decode
         ArchiveFields.SetLoadFields("Table ID");
         if ArchiveFields.FindSet() then
             repeat
@@ -236,6 +425,7 @@ codeunit 51015 "TOO Pipou Threads Mgt."
         SessionEvent: Record "Session Event";
         Thread: Record "TOO Pipou Thread";
         Mgt: Codeunit "TOO Pipou Mgt.";
+        ThreadClosedErr: Label 'Unhandled error in thread %1, thread closed unexpectedly at %2.\Session ID %3 \ Closing comment : %4', Comment = 'Erreur non gérée dans le thread %1, thread fermé de manière inattendue à %2.\ID de session %3 \ Commentaire de fermeture : %4';
     begin
         if not Thread.Get(ThreadNo) then
             exit; // process may be fully completed
@@ -272,22 +462,25 @@ codeunit 51015 "TOO Pipou Threads Mgt."
                             if Archive.Delete(true) then;
                         end;
                         ErrorThrown := true;
-                        ErrorMsg := StrSubstNo('Unhandled error in thread %1, thread closed unexpectedly at %2.\Session ID %3 \ Closing comment : %4', ThreadNo, SessionEvent."Event Datetime", Thread."Session ID", SessionEvent.Comment);
+                        ErrorMsg := StrSubstNo(ThreadClosedErr, ThreadNo, SessionEvent."Event Datetime", Thread."Session ID", SessionEvent.Comment);
                     end;
             end;
 
             // Update UI
             ThreadTxt := 'Thread ' + Format(ThreadNo) + ' : ' + Format(Thread.Status);
             if Thread.Status <> Thread.Status::"Completed ✅" then begin
-                if Thread."Total Rec. To Process" > 0 then
-                    ThreadTxt += '  [' + Mgt.ProgressBar(Thread."Total Rec. Proceed" / Thread."Total Rec. To Process") + ']  ';
+                if Thread."Weight To Process" > 0 then // AL import : counted in decoded bytes
+                    ThreadTxt += '  [' + Mgt.ProgressBar(Thread."Weight Proceed" / Thread."Weight To Process") + ']  '
+                else
+                    if Thread."Total Rec. To Process" > 0 then
+                        ThreadTxt += '  [' + Mgt.ProgressBar(Thread."Total Rec. Proceed" / Thread."Total Rec. To Process") + ']  ';
                 if Thread.Status in [Thread.Status::"Exporting Data", Thread.Status::"Compressing - Storing"] then begin
                     ThreadTxt += 'Current Table : ';
                     ThreadTxt += Format(Thread."Current Table") + ' (' + Format(Thread."Current Table Progress %") + '%)';
                 end;
                 if Thread.Status in [Thread.Status::"Decompressing - Decoding", Thread.Status::"Importing Data", Thread.Status::"Truncating Table", Thread.Status::Commiting] then begin
                     ThreadTxt += 'Current File : ';
-                    ThreadTxt += Format(Thread."Current File") + ' (' + Format(Thread."Current File Progress %") + '%)';
+                    ThreadTxt += Format(Thread."Current File").Substring(8) + ' (' + Format(Thread."Current File Progress %") + '%)';
                 end;
             end;
         end;
@@ -301,7 +494,7 @@ codeunit 51015 "TOO Pipou Threads Mgt."
         ActiveSession: Record "Active Session";
         Archive: Record "TOO Pipou Archive";
         Thread: Record "TOO Pipou Thread";
-        CanNotRunTwoExport: Label 'An another import or export has been detected and is running by user "%1", started at %2.\ Please wait for this process to finish or force kill the session to start over.';
+        CanNotRunTwoExportErr: Label 'An another import or export has been detected and is running by user "%1", started at %2.\ Please wait for this process to finish or force kill the session to start over.', Comment = 'Une autre importation ou exportation a été détectée et est en cours d’exécution par l’utilisateur « %1 », démarrant à %2.\ Veuillez attendre la fin de ce processus ou forcer la fermeture de la session pour recommencer.';
     begin
         // Check if another export is running
         Thread.SetFilter(Status, '<>%1&<>%2', Thread.Status::"Completed ✅", Thread.Status::"❌ Error");
@@ -317,10 +510,14 @@ codeunit 51015 "TOO Pipou Threads Mgt."
                 end else
                     // Session running - check Archive exists
                     if Archive.Get(Thread."Archive Name", Thread."Archive ID") then
-                        Error(CanNotRunTwoExport, ActiveSession."User ID", Thread.SystemCreatedAt)
+                        Error(CanNotRunTwoExportErr, ActiveSession."User ID", Thread.SystemCreatedAt)
                     else
                         Thread.Delete();
             until Thread.Next() = 0;
     end;
     #endregion
+
+    var
+        RateTimes: List of [DateTime];   // EstRemainingDuration : samples of the last minutes
+        RateCosts: List of [BigInteger];
 }

@@ -1,7 +1,7 @@
 page 51021 "TOO Pipou Archive Card"
 {
     ApplicationArea = All;
-    Caption = 'Company Data Archive Card';
+    Caption = 'Pipou Archive', Comment = 'Archive Pipou';
     InsertAllowed = false;
     ModifyAllowed = false;
     PageType = Card;
@@ -13,7 +13,7 @@ page 51021 "TOO Pipou Archive Card"
         {
             group(Info)
             {
-                Caption = 'General';
+                Caption = 'General', Comment = 'Général';
                 field("Archive Name";
                 Rec."Archive Name")
                 { }
@@ -21,10 +21,9 @@ page 51021 "TOO Pipou Archive Card"
 
                 group(DataContent)
                 {
-                    Caption = 'Data Content';
+                    Caption = 'Data Content', Comment = 'Contenue des données';
 
                     field("Total Records"; Rec."Total Records") { }
-                    field("Files Size (KB)"; Rec."Files Size (KB)") { }
                     field("Files Compressed Size (KB)"; Rec."Files Compressed Size (KB)") { }
                     field("Compression Ratio (%)"; Rec."Compression Ratio (%)") { }
                     field("No. Files"; Rec."No. Files") { }
@@ -32,20 +31,18 @@ page 51021 "TOO Pipou Archive Card"
                 }
                 group(Encoding)
                 {
-                    field("Prefered Compression Mode"; Rec."Prefered Compression Mode") { }
-                    group(CompLvl)
+                    field(Version; Rec.Version)
                     {
-                        ShowCaption = false;
-                        Visible = (Rec."Prefered Compression Mode" = Rec."Prefered Compression Mode"::"Auto (On-Premise)");
-                        field("Compression Level"; Rec."Compression Level") { }
+                        Caption = 'CARC Version', Comment = 'Version CARC';
+                        Editable = false;
                     }
-                    field("Enable Columns Transcoding"; Rec."Enable Columns Transcoding") { }
+                    field("Compression Preset"; Rec."Compression Preset") { }
                 }
                 group(Export)
                 {
-                    Caption = 'Exported From';
+                    Caption = 'Exported From', Comment = 'Export';
 
-                    field("Exported From Company"; Rec."Exported From Company") { }
+                    // Companies : the factbox, one line per entity with its "Imported To"
                     field("Exported Date Time"; Rec."Exported Date Time") { }
                     field("Export Duration"; Rec."Export Duration") { }
                     field("Import Duration"; Rec."Import Duration") { }
@@ -61,12 +58,16 @@ page 51021 "TOO Pipou Archive Card"
                 }
                 group(Import)
                 {
-                    Caption = 'Import';
-                    Visible = (Rec."Process Status" = Rec."Process Status"::"✅ Imported") or (Rec."Process Status" = Rec."Process Status"::"✅ Partially Imported") or (Rec."Process Status" = Rec."Process Status"::"⌛ Importing");
+                    Caption = 'Import', Comment = 'Import';
+                    Visible = (Rec."Process Status" = Rec."Process Status"::"✅ Imported") or (Rec."Process Status" = Rec."Process Status"::"⌛ Importing");
 
-                    field("Import Destination Company"; Rec."Import Destination Company") { }
+                    field("Import Entity Name"; Rec."Import Entity Name") { }
                     field("Imported Files"; Rec."Imported Files") { }
                     field("Import Use SQL Bulk"; Rec."Import Use SQL Bulk") { }
+                    field("Idx Disable Min. Records"; Rec."Idx Disable Min. Records")
+                    {
+                        Enabled = Rec."Import Use SQL Bulk";
+                    }
                     field("Import Warning / Error"; Rec."Import Warning / Error") { }
                 }
 
@@ -75,6 +76,7 @@ page 51021 "TOO Pipou Archive Card"
                     ShowCaption = false;
                     field(Stop; StopTxt)
                     {
+                        ToolTip = 'Stops the running import or export.', Comment = 'Permet d''arrêter l''import ou l''export en cours.';
                         Editable = false;
                         ShowCaption = false;
 
@@ -82,7 +84,7 @@ page 51021 "TOO Pipou Archive Card"
                         var
                             ActiveSession: Record "Active Session";
                             Thread: Record "TOO Pipou Thread";
-                            ConfirmLbl: Label 'This action will stop all threads and any uncommited import/export data will be lost. This is irreversible. Continue ?';
+                            ConfirmLbl: Label 'This action will stop all threads and any uncommited import/export data will be lost. This is irreversible. Continue ?', Comment = 'Cette action arrêtera tous les threads et toutes les données d''importation/exportation non validées seront perdues. C''est irréversible. Continuer ?';
                         begin
                             if not Confirm(ConfirmLbl) then
                                 exit;
@@ -112,6 +114,7 @@ page 51021 "TOO Pipou Archive Card"
                     }
                     field(Refresh; RefreshTxt)
                     {
+                        ToolTip = 'Refreshes the page to show the latest progress of the import or export.', Comment = 'Permet d''actualiser la page pour afficher l''avancement le plus récent de l''import ou de l''export.';
                         Editable = false;
                         ShowCaption = false;
 
@@ -123,7 +126,8 @@ page 51021 "TOO Pipou Archive Card"
                     }
                     field(AutoRefresh; AutoRefresh)
                     {
-                        Caption = 'Auto-refresh';
+                        Caption = 'Auto-refresh', Comment = 'Actualisation automatique';
+                        ToolTip = 'Specifies whether the page refreshes itself every second while the archive is being imported or exported.', Comment = 'Spécifie si la page s''actualise d''elle-même chaque seconde pendant l''import ou l''export de l''archive.';
                     }
                 }
 
@@ -131,7 +135,8 @@ page 51021 "TOO Pipou Archive Card"
 
                 field(GlobalProgressBar; GlobalProgressBar)
                 {
-                    Caption = 'Progression total';
+                    Caption = 'Progression total', Comment = 'Progression totale';
+                    ToolTip = 'Shows the overall progress of the running import or export as a progress bar.', Comment = 'Affiche l''avancement global de l''import ou de l''export en cours sous forme de barre de progression.';
                     ColumnSpan = 2;
                     Editable = false;
                     Width = 25;
@@ -139,13 +144,15 @@ page 51021 "TOO Pipou Archive Card"
 
                 field(GlobalEstRemDuration; GlobalEstRemDuration)
                 {
-                    Caption = 'Estimated Remaining Duration';
+                    Caption = 'Estimated Remaining Duration', Comment = 'Durée restante estimée';
+                    ToolTip = 'Shows the estimated time left before the running import or export completes.', Comment = 'Affiche le temps restant estimé avant la fin de l''import ou de l''export en cours.';
                     Editable = false;
                     Width = 15;
                 }
                 field(AvgRecPerSecond; AvgRecPerSecond)
                 {
-                    Caption = 'Avg. Rec/S';
+                    Caption = 'Avg. Rec/S', Comment = 'Rec/S Moy.';
+                    ToolTip = 'Shows the average number of records processed per second since the running import or export started.', Comment = 'Affiche le nombre moyen d''enregistrements traités par seconde depuis le début de l''import ou de l''export en cours.';
                     Editable = false;
                 }
             }
@@ -172,7 +179,7 @@ page 51021 "TOO Pipou Archive Card"
                 trigger Refresh()
                 var
                     PreviousStatusExporting: Boolean;
-                    ConfirmLbl: Label 'Export as finished. Would you like to download the archive ? (~%1 %2) ?';
+                    ConfirmLbl: Label 'Export as finished. Would you like to download the archive ? (~%1 %2) ?', Comment = 'Export terminé. Souhaitez-vous télécharger l''archive ? (~%1 %2) ?';
                 begin
                     PreviousStatusExporting := (Rec."Process Status" = Rec."Process Status"::"⌛ Exporting");
                     if RefreshCounter > 900 then
@@ -194,16 +201,35 @@ page 51021 "TOO Pipou Archive Card"
                 end;
             }
         }
+        area(FactBoxes)
+        {
+            part(EntitiesFactBox; "TOO Pipou Arch. Entity FactBox")
+            {
+                SubPageLink = "Archive ID" = field("Archive ID");
+            }
+        }
     }
 
     #region Actions
     actions
     {
+        area(Navigation)
+        {
+            action(Companies)
+            {
+                Caption = 'Companies', Comment = 'Sociétés';
+                Image = Company;
+                RunObject = page "TOO Pipou Archive Entities";
+                RunPageLink = "Archive ID" = field("Archive ID");
+                ToolTip = 'Shows the companies (CARC entities) the archive holds.', Comment = 'Affiche les sociétés (entités CARC) contenues dans l''archive.';
+            }
+        }
         area(Processing)
         {
             action(Download)
             {
-                Caption = 'Download archive';
+                Caption = 'Download archive', Comment = 'Télécharger l''archive';
+                ToolTip = 'Download the archive file to your computer after confirming its approximate size.', Comment = 'Téléchargez le fichier d''archive sur votre ordinateur après confirmation de sa taille approximative.';
                 Image = Download;
                 Promoted = true;
                 PromotedCategory = Process;
@@ -212,7 +238,7 @@ page 51021 "TOO Pipou Archive Card"
 
                 trigger OnAction()
                 var
-                    ConfirmLbl: Label 'This archive file is ~%1 %2.\ Download the file ?';
+                    ConfirmLbl: Label 'This archive file is ~%1 %2.\ Download the file ?', Comment = 'Le fichier d''archive fait environ %1 %2.\ Télécharger le fichier ?';
                 begin
                     if Confirm(StrSubstNo(ConfirmLbl, Round(Rec."Files Compressed Size (KB)" / 1024, 0.1), 'MB')) then
                         Rec.DownloadArchiveFile();
@@ -220,13 +246,13 @@ page 51021 "TOO Pipou Archive Card"
             }
             action(Apply)
             {
-                Caption = 'Apply Data';
+                Caption = 'Apply Data', Comment = 'Appliquer les données';
                 Image = ImportDatabase;
                 Promoted = true;
                 PromotedCategory = Process;
                 PromotedIsBig = true;
                 PromotedOnly = true;
-                ToolTip = 'Apply archive data content to a specific company';
+                ToolTip = 'Apply archive data content to a specific company', Comment = 'Appliquer le contenu des données d''archive à une société spécifié';
 
                 trigger OnAction()
                 var
@@ -242,7 +268,8 @@ page 51021 "TOO Pipou Archive Card"
             }
             action(Reset)
             {
-                Caption = 'Reset Import State';
+                Caption = 'Reset Import State', Comment = 'Réinitialiser l’état d’importation';
+                ToolTip = 'Reset the import progress of the archive (imported files, truncation flags, import log) so that the import can be redone.', Comment = 'Réinitialisez l''avancement d''import de l''archive (fichiers importés, indicateurs de troncature, journal d''import) pour pouvoir refaire l''import.';
                 Image = ResetStatus;
                 Promoted = true;
                 PromotedCategory = Process;
@@ -254,12 +281,13 @@ page 51021 "TOO Pipou Archive Card"
                     ArchFiles: Record "TOO Pipou Archive Files";
                     ArchTables: Record "TOO Pipou Archive Tables";
                     ArchLogs: Record "TOO Pipou Import Log";
-                    StatusErrLbl: Label 'The processing state must be empty to reset import.';
+                    StatusErrLbl: Label 'The processing state must be empty to reset import.', Comment = 'L’état de traitement doit être vide pour réinitialiser l’importation.';
+                    ResetImportQst: Label 'Continue and reset any current import progression for selected archive "%1" ?', Comment = 'Continuer et réinitialiser la progression de l''importation en cours pour l''archive sélectionnée "%1" ?';
                 begin
                     if not (Rec."Process Status" in [Rec."Process Status"::" ", Rec."Process Status"::"✅ Imported"]) then
                         Error(StatusErrLbl);
 
-                    if Confirm(StrSubstNo('Continue and reset any current import progression for selected archive "%1" ?', Rec."Archive Name")) then begin
+                    if Confirm(StrSubstNo(ResetImportQst, Rec."Archive Name")) then begin
                         Rec."Process Status" := Rec."Process Status"::" ";
                         Rec.Modify();
                         ArchFiles.SetRange("Archive ID", Rec."Archive ID");
@@ -277,38 +305,39 @@ page 51021 "TOO Pipou Archive Card"
 
     trigger OnAfterGetRecord()
     var
-        Thread: Record "TOO Pipou Thread";
+        ArchThreads: Record "TOO Pipou Thread";
     begin
         if Rec."Process Status" in [Rec."Process Status"::"⌛ Exporting", Rec."Process Status"::"⌛ Importing", Rec."Process Status"::"✅ Exported", Rec."Process Status"::"✅ Imported", Rec."Process Status"::"✅ Partially Imported"] then
             IsProcessing := true
         else begin
-            Thread.SetRange("Archive ID", Rec."Archive ID");
-            IsProcessing := not Thread.IsEmpty;
+            ArchThreads.SetRange("Archive ID", Rec."Archive ID");
+            IsProcessing := not ArchThreads.IsEmpty;
         end;
     end;
 
     local procedure UpdateProcessProgression()
     var
-        Thread: Record "TOO Pipou Thread";
-        RemProgress: Decimal;
+        ArchThreads: Record "TOO Pipou Thread";
         ElapsedTime: Duration;
     begin
         if IsProcessing then begin
-            Thread.CalcSums("Total Rec. Proceed");
+            ArchThreads.CalcSums("Total Rec. Proceed", "Weight Proceed", "Weight To Process", "Cost Proceed", "Cost To Process");
 
-            // Progress bar
-            if Rec."Total Records" > 0 then
-                GlobalProgress := (Thread."Total Rec. Proceed" / Rec."Total Records")
+            // Progress bar : in decoded bytes when the AL import counts them, else in records
+            if ArchThreads."Weight To Process" > 0 then
+                GlobalProgress := ArchThreads."Weight Proceed" / ArchThreads."Weight To Process"
             else
-                GlobalProgress := 0;
+                if Rec."Total Records" > 0 then
+                    GlobalProgress := (ArchThreads."Total Rec. Proceed" / Rec."Total Records")
+                else
+                    GlobalProgress := 0;
             GlobalProgressBar := ProgressBar(GlobalProgress, 15);
 
             // Remaining Duration
-            if (GlobalProgress > 0) and (Thread."Total Rec. Proceed" > 1000) then begin
+            if (GlobalProgress > 0) and (ArchThreads."Total Rec. Proceed" > 1000) then begin
                 ElapsedTime := Round(CurrentDateTime - Rec."Process Started At", 1000);
-                RemProgress := (1 - GlobalProgress) / GlobalProgress;
-                GlobalEstRemDuration := Round(ElapsedTime * RemProgress + 5000, 10000, '>');
-                AvgRecPerSecond := Round(Thread."Total Rec. Proceed" / ElapsedTime * 1000, 1);
+                GlobalEstRemDuration := ThreadsMgt.EstRemainingDuration(ElapsedTime, GlobalProgress, ArchThreads."Cost Proceed", ArchThreads."Cost To Process");
+                AvgRecPerSecond := Round(ArchThreads."Total Rec. Proceed" / ElapsedTime * 1000, 1);
             end else begin
                 GlobalEstRemDuration := 0;
                 AvgRecPerSecond := 0;
@@ -344,14 +373,15 @@ page 51021 "TOO Pipou Archive Card"
 
 
     var
+        ThreadsMgt: Codeunit "TOO Pipou Threads Mgt."; // page instance : keeps the rate history of EstRemainingDuration
         AutoRefresh: Boolean;
         IsProcessing: Boolean;
         GlobalProgress: Decimal;
         GlobalEstRemDuration: Duration;
         AvgRecPerSecond: Integer;
         RefreshCounter: Integer;
-        RefreshLbl: Label '🔄 Refresh';
-        StopLbl: Label '🛑 Stop Process';
+        RefreshLbl: Label '🔄 Refresh', Comment = '🔄 Actualiser';
+        StopLbl: Label '🛑 Stop Process', Comment = '🛑 Arrêter le processus';
         GlobalProgressBar: Text;
         RefreshTxt: Text;
         StopTxt: Text;

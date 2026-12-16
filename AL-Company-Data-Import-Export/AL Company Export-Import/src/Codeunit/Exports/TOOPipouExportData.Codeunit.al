@@ -21,8 +21,8 @@ codeunit 51005 "TOO Pipou Export Data"
         ArchTotalRecSize: Integer;
         RecProceed: Integer;
         SessionID: Integer;
-        NothingToImportLbl: Label 'There is nothing left to import for selected table. Reset the archive import state to redo the import.';
-        Progress: Label 'Exporting Data from company #1####\-\Elapsed time : #2########\ Estimated duration : #3#######\-\Global progression :\#4#########\Records : #6######\Compressed Size (KB) : #7#######-\#8######\-\#9######\-\#10######\-\#11######\-\#12######\-\#13######';
+        NothingToImportLbl: Label 'There is nothing left to import for selected table. Reset the archive import state to redo the import.', Comment = 'Il ne reste rien à importer pour la table sélectionnée. Réinitialisez l''état d''import de l''archive pour refaire l''import.';
+        ProgressMsg: Label 'Exporting Data from company #1####\-\Elapsed time : #2########\ Estimated duration : #3#######\-\Global progression :\#4#########\Records : #6######\Compressed Size (KB) : #7#######-\#8######\-\#9######\-\#10######\-\#11######\-\#12######\-\#13######', Comment = 'Exportation des données de la société #1####\-\Temps écoulé : #2########\ Durée estimée : #3#######\-\Progression globale :\#4#########\Enregistrements : #6######\Taille compressée (Ko) : #7#######-\#8######\-\#9######\-\#10######\-\#11######\-\#12######\-\#13######';
         ErrorCallStack, ErrorMessage : Text;
         ThreadTxt: Text;
     begin
@@ -56,9 +56,8 @@ codeunit 51005 "TOO Pipou Export Data"
         if Archive."Enable Dictionaries" then begin
             Win.Open('Detecting dictionaries candidat...');
             DictRec.DetectDictionariesFields(Archive);
-            // Option dictionaries : pure metadata, built and published right here. They need no thread assignment,
-            // no parent read and no wait, so nothing above applies to them.
-            DictRec.DetectOptionDictionaries(Archive);
+            // No option dictionary : an Option column is a plain varint (same compressed size as an ordinal map on a
+            // real archive, without the per cell member scan nor the shared "opt$" rows).
             Win.Close();
         end;
 
@@ -85,6 +84,10 @@ codeunit 51005 "TOO Pipou Export Data"
             TotFileSize := Thread."Files Size (KB)";
             TotCompSize := Thread."Files Compressed Size (KB)";
             Win.Close();
+            // OnRun logs a table error on the thread row and exits : without this the caller only saw "no data found"
+            if Thread.Get(1) then
+                if Thread.Status = Thread.Status::"❌ Error" then
+                    ThrowError(Archive, Thread."Error Message", Thread."Error CallStack");
         end else begin
             Win.Open('Starting Threads...');
             // Start sessions
@@ -115,7 +118,7 @@ codeunit 51005 "TOO Pipou Export Data"
             StartDT := CurrentDateTime;
 
             // Monitor thread until all data proceed
-            Win.Open(Progress);
+            Win.Open(ProgressMsg);
             Win.Update(1, Archive."Exported From Company");
 
             while (not AllThreadCompleted) do begin
@@ -196,7 +199,7 @@ codeunit 51005 "TOO Pipou Export Data"
     var
         ActiveSession: Record "Active Session";
         Thread: Record "TOO Pipou Thread";
-        ThreadErrLbl: Label '%1\-\CallStack :\%2', Comment = '%1 = error message, %2 = call stack';
+        ErrorWithStackErr: Label '%1\-\CallStack :\%2', Locked = true;
     begin
         // Kill all other threads
         Thread.SetRange("Archive ID", Archive."Archive ID");
@@ -213,7 +216,7 @@ codeunit 51005 "TOO Pipou Export Data"
             Archive.Delete(true);
             Commit();
         end;
-        Error(ThreadErrLbl, Msg, ErrorCallStack);
+        Error(ErrorWithStackErr, Msg, ErrorCallStack);
     end;
     #endregion
 
@@ -221,6 +224,7 @@ codeunit 51005 "TOO Pipou Export Data"
     trigger OnRun()
     var
         Archive: Record "TOO Pipou Archive";
+        ArchEntity: Record "TOO Pipou Archive Entity";
         ArchFiles: Record "TOO Pipou Archive Files";
         ArchiveTables: Record "TOO Pipou Archive Tables";
         OtherThreads: Record "TOO Pipou Thread";
@@ -234,19 +238,10 @@ codeunit 51005 "TOO Pipou Export Data"
         end;
         BlobMaxSize := Archive."Blob Max Size";
         OneByte := 1;
-        SentinelByte := 255; // byte ordinal sentinel : "the literal follows inline"
-        AllALTypes.Open(Database::"TOO All Types");
-        DefTextFieldRef := AllALTypes.Field(10);
-        DefCodeFieldRef := AllALTypes.Field(11);
-        DefDateFieldRef := AllALTypes.Field(12);
-        DefTimeFieldRef := AllALTypes.Field(13);
-        DefDateTimeFieldRef := AllALTypes.Field(14);
-        DefIntFieldRef := AllALTypes.Field(15);
-        DefBigIntFieldRef := AllALTypes.Field(16);
-        DefDecFieldRef := AllALTypes.Field(17);
-        DefDurFieldRef := AllALTypes.Field(18);
-        DefRecIDFieldRef := AllALTypes.Field(19);
-        DefDateFormulaFieldRef := AllALTypes.Field(20);
+        EscapeByte := 255; // CARC dictionary code : the value follows in the escapes (CARC.md §6.7)
+        // datetime v = ms since 1753-01-01T00:00:00Z ; taken from the next day, 1753-01-01 itself is 0DT (TOO CARC Codec)
+        Evaluate(CarcBaseDT, '1753-01-02T00:00:00Z', 9);
+        LoadEntities(Archive);
 
         // Table range to proceed. Ordered by "Export Order" : the dictionary sources of this thread first, then the
         // tables that depend on no foreign dictionary, then the ones that read a dictionary another thread builds.
@@ -264,8 +259,6 @@ codeunit 51005 "TOO Pipou Export Data"
 
 
         // Init
-        CR[1] := 13; // Carriage return, '\r'
-        LF[1] := 10; // Line feed, '\n'
         PipouMgt.Initialize(Archive."Blob Max Size", Archive.ClassifiedDataHandling);
 
         // Loop tables
@@ -311,6 +304,7 @@ codeunit 51005 "TOO Pipou Export Data"
             if Archive."Files Size (KB)" > 0 then
                 Archive."Compression Ratio (%)" := 100 * (1 - (Archive."Files Compressed Size (KB)" / Archive."Files Size (KB)"));
             Archive.Modify();
+            ArchEntity.UpdateTotalRecords(Archive."Archive ID");
             Commit();
             // Remove all threads  1sec later (in case GUI waiting for Completed state)
             Sleep(1000);
@@ -342,6 +336,7 @@ codeunit 51005 "TOO Pipou Export Data"
         // Read here and not in OnRun : the gate below is the first use of the flag, and an assignment sitting after
         // this call left it false for the whole build, which silently disabled every dictionary of the archive.
         EnableArchiveDict := Archive."Enable Dictionaries";
+        EnableCodecs := Archive."Enable Columns Transcoding";
 
         // FK dictionaries : build the ones planned on the tables of this thread, then export straight away. The
         // preparation is split across the threads instead of being a sequential barrier, and a column encoded
@@ -385,1187 +380,1293 @@ codeunit 51005 "TOO Pipou Export Data"
     end;
     #endregion
 
+
     #region ExportTbleData
+    // CARC writer (CARC.md). Every column gets a codec decided once per table from the field metadata (CARC.md §10.1,
+    // no trial) and kept in ColMode, one write branch per cell :
+    //   1 bool plain        2 i32 varint       3 i32 delta (key)   4 i64 varint       5 i64 delta (key)
+    //   6 dec plain         7 date delta (key) 8 time varint       9 datetime delta   10 guid plain
+    //   11 text plain       12 text front      13 text tabledict   14 text global (FK) 20 date plain
+    //   16 dateformula text 17 recordid ref    18 blob plain       19 tablefilter text
+    //   Codecs off ("Enable Columns Transcoding" = false) : 21 i32 plain, 22 i64 plain, 23 time plain, 24 datetime
+    //   plain, 20 for every date, 11 for every text but the FK dictionaries (14) ; no sample plan.
+    // The first rows of the table then refine the plan (PlanFromSample) : front for the text columns ordered like the
+    // key, sameAs (CARC.md §8.1) for the columns equal to another one on most rows.
+    // Measured 2026-11-05 on a real archive (3.3 GB raw, bsc) : date plain -0.9 %, front -4.8 %, sameAs -3.6 % and
+    // -17 % of compressor input ; datetime planes / plain / varint and guid planes were all larger than below.
+    // The rows of a table are exported company after company (CARC entities), in primary key order : small companies
+    // share a chunk ("mixed chunk", whole entities only), a company that does not fit gets chunks of its own.
     [TryFunction]
     procedure ExportTableData(var Thread: Record "TOO Pipou Thread"; var Archive: Record "TOO Pipou Archive"; var Table: Record "TOO Pipou Archive Tables")
+    var
+        E: Integer;
+        EntityRows: Integer;
+        EstBytes: Decimal;
     begin
         // Ignore export of it self
-        if Table."Table ID" in [Database::"TOO Pipou Archive Files", Database::"TOO Pipou Archive", Database::"TOO Pipou Import Log", Database::"TOO Pipou Archive Fields", Database::"TOO Pipou Archive Tables", Database::"TOO Pipou Thread"] then
+        if Table."Table ID" in [Database::"TOO Pipou Archive Files", Database::"TOO Pipou Archive", Database::"TOO Pipou Import Log", Database::"TOO Pipou Archive Fields", Database::"TOO Pipou Archive Tables", Database::"TOO Pipou Thread", Database::"TOO Pipou Archive Dict.", Database::"TOO Pipou Archive Entity"] then
             exit;
-
-        // Open Record
-        RecRef.Open(Table."Table ID", false, Archive."Exported From Company");
         if Table."No. of Records" = 0 then
             exit;
 
         // reset
         TableRecPos := 0;
         UnCheckedPos := 0;
-        EnableFieldDict := false;
-        EnableOptDict := false;
-        EnableColStore := false;
-        FieldsCount := 0;
-        DictFirstIdx := 0;
-        OptFirstIdx := 0;
-        OptSlotCount := 0;
-        Clear(OptSlotByName);
+        TableChunkNo := 0;
+        TableClosedBytes := 0;
         InlineDictCount := 0;
+        if not SetupColumns(Thread, Archive, Table) then
+            exit; // nothing exported for this table
 
-        // Enable transposition on 100+ records
-        if Archive."Enable Columns Transcoding" then
-            EnableColStore := (Table."No. of Records" > 100);
+        SetupInlineDictionaries(Archive, Table);
 
-        #region Field definition
-        // Store fields ID in array for faster reference
-        Clear(PlainFieldIds);
-        Clear(PlainClassified);
-        Clear(DictFieldIds);
-        Clear(DictFileNames);
-        Clear(OptFieldIds);
-        Clear(OptFileNames);
+        // Shared table (DataPerCompany = false) : one pass, entity 0
+        if Table.DataPerCompany then
+            TableEntityCount := EntityIds.Count()
+        else
+            TableEntityCount := 1;
+
+        PlanFromSample(Archive, Table);
+
+        StartChunk();
+        LastThreadUpdateDT := CurrentDateTime;
+        for E := 1 to TableEntityCount do begin
+            if Table.DataPerCompany then begin
+                CurEntityID := EntityIds.Get(E);
+                OpenEntity(Table, EntityNames.Get(E), true);
+            end else begin
+                CurEntityID := 0;
+                OpenEntity(Table, Archive."Exported From Company", true);
+            end;
+
+            EntityRows := RecRef.Count();
+            if EntityRows > 0 then begin
+                // Mixed chunk rule (CARC.md §3.3) : a company joins the open chunk only whole and within the mixed
+                // budget, estimated from the bytes per row the table has written so far
+                if ChunkRows > 0 then begin
+                    EstBytes := 0;
+                    if TableRecPos > 0 then
+                        EstBytes := (TableClosedBytes + CurrentChunkBytes()) / TableRecPos * EntityRows;
+                    if ChunkOwn or (CurrentChunkBytes() + EstBytes > PipouMgt.MixedChunkMaxSize()) then begin
+                        CloseChunk(Thread, Archive, Table);
+                        StartChunk();
+                    end;
+                end;
+                RunBegin(CurEntityID);
+                ExportEntityRows(Thread, Archive, Table);
+                RunFlush();
+                // A company split over several chunks owns them : the next company starts a fresh one
+                if ChunkOwn and (ChunkRows > 0) and (E < TableEntityCount) then begin
+                    CloseChunk(Thread, Archive, Table);
+                    StartChunk();
+                end;
+            end;
+            RecRef.Close();
+        end;
+        TableRecPos += UnCheckedPos;
+        ThreadRecProceed += UnCheckedPos;
+        UnCheckedPos := 0;
+
+        // Dictionaries filled by the loops above (every company) : published before the last chunk is compressed,
+        // so a thread that reaches one of them finds it built instead of rebuilding it itself.
+        if InlineDictCount > 0 then
+            DictRec.WriteDictionaries(Archive, Table."Table ID", InlineFileNames, InlineValues);
+
+        if ChunkRows > 0 then
+            CloseChunk(Thread, Archive, Table);
+
+        // Dictionaries this table really used : "FieldAllEmpty" means "column never written to a chunk" (CloseChunk).
+        // A dictionary no table marks here is left out of the archive.
+        for I := 1 to FieldsCount do
+            if (ColMode[I] = 14) and not FieldAllEmpty[I] then begin
+                Tablefields.Get(Archive."Archive ID", Table."Table ID", FieldIDList[I]);
+                DictRec.MarkUsed(Archive."Archive ID", Tablefields."Dictionary File Name");
+            end;
+    end;
+
+    /// <summary>Column plan of the table : codec per field, masked and dictionary flags stamped for carc.json.</summary>
+    local procedure SetupColumns(var Thread: Record "TOO Pipou Thread"; var Archive: Record "TOO Pipou Archive"; var Table: Record "TOO Pipou Archive Tables"): Boolean
+    var
+        Kind: Integer;
+        IsPK: Boolean;
+        Masked: Boolean;
+    begin
+        FieldsCount := 0;
+        LocDictCount := 0;
+        Clear(LocDictList);
+        Clear(LocValList);
+        Clear(LoadFieldIds);
         Tablefields.ReadIsolation := Tablefields.ReadIsolation::ReadUncommitted;
         Tablefields.SetRange("Archive ID", Archive."Archive ID");
         Tablefields.SetRange("Table ID", Table."Table ID");
-        if Tablefields.FindSet(false) then begin
-            RecRef.SetLoadFields(Tablefields."Field ID"); // Set only the first field to load, then add other fields in the loop
-            // Single pass : the classification test is a ToLower plus a 26 entry string comparison, and it used to
-            // run once per grouping pass on every field of every table. Each field is evaluated once here and lands
-            // in its group list ; the three loops below only materialize what the hot loop reads.
-            repeat
-                FieldClassified := PipouMgt.IsFieldAnonymized(Tablefields, Archive.ClassifiedDataHandling);
-                // Dictionary : only column oriented files carry ordinals, and a dropped classified column never does.
-                // Gated on the archive flag too : the encoding loops below are, so a column left in the dictionary
-                // group by a stale "Use Dictionary" flag would be written by no loop at all.
-                FieldIsDict := EnableArchiveDict and EnableColStore and Tablefields."Use Dictionary" and not FieldClassified;
-                // Option and FK dictionaries never overlap : the FK detection only ever flags Code and Text columns
-                FieldIsOptDict := FieldIsDict and (Tablefields."Field Type" = Tablefields."Field Type"::Option);
-                if FieldIsOptDict then
-                    FieldIsDict := false;
-                // Stamp what the column actually gets, not what the detection planned : the import reads the flag
-                // instead of replaying these rules, which is what kept the two sides able to disagree.
-                if Tablefields."Use Dictionary" <> (FieldIsDict or FieldIsOptDict) then begin
-                    StampedFields.Get(Tablefields."Archive ID", Tablefields."Table ID", Tablefields."Field ID");
-                    StampedFields."Use Dictionary" := FieldIsDict or FieldIsOptDict;
-                    StampedFields.Modify();
-                end;
-                // Only query thoses fields to SQL
-                RecRef.AddLoadFields(Tablefields."Field ID");
-                if FieldIsDict then begin
-                    DictFieldIds.Add(Tablefields."Field ID");
-                    DictFileNames.Add(Tablefields."Dictionary File Name");
-                end else
-                    if FieldIsOptDict then begin
-                        OptFieldIds.Add(Tablefields."Field ID");
-                        OptFileNames.Add(Tablefields."Dictionary File Name");
-                    end else begin
-                        PlainFieldIds.Add(Tablefields."Field ID");
-                        PlainClassified.Add(FieldClassified);
-                    end;
-            until Tablefields.Next() = 0;
-
-            // Plain columns take the low indexes, FK dictionary columns the next ones, option dictionary columns the
-            // high ones, so each loop of the hot path stays flat with no per field test at all. Column order is free
-            // in column storage, every column carries its Field ID in columns.json and the import resolves it by ID.
-            for K := 1 to PlainFieldIds.Count() do begin
-                FieldsCount += 1;
-                FieldIDList[FieldsCount] := PlainFieldIds.Get(K);
-                FieldDataClassifed[FieldsCount] := PlainClassified.Get(K);
-                FieldAllEmpty[FieldsCount] := true; // will be set to false at first occurence of none empty data
-                DanglingFKCount[FieldsCount] := 0;
-                // Prepare per column blob for transposed Bin (parquet like format)
-                if EnableColStore then
-                    ColumnOutStrArr[FieldsCount] := ColumnBlobArr[FieldsCount].CreateOutStream();
+        if not Tablefields.FindSet(false) then
+            exit(false);
+        repeat
+            Kind := Codec.KindOf(Tablefields."Field Type");
+            Masked := (Kind = 0) or PipouMgt.IsFieldAnonymized(Tablefields, Archive.ClassifiedDataHandling);
+            // Dictionary : only Code/Text (FK) columns, never a masked one. Gated on the archive flag too : a stale
+            // "Use Dictionary" would otherwise name a dictionary nobody builds. Options are plain varints.
+            FieldIsDict := EnableArchiveDict and Tablefields."Use Dictionary" and not Masked and (Tablefields."Field Type" <> Tablefields."Field Type"::Option);
+            // Stamp what the column actually gets : carc.json is written from these flags
+            if (Tablefields."Use Dictionary" <> FieldIsDict) or (Tablefields.Masked <> Masked) or (Tablefields.Kind <> Kind) then begin
+                StampedFields.Get(Tablefields."Archive ID", Tablefields."Table ID", Tablefields."Field ID");
+                StampedFields."Use Dictionary" := FieldIsDict;
+                StampedFields.Masked := Masked;
+                StampedFields.Kind := Kind;
+                StampedFields.Modify();
             end;
-
-            DictFirstIdx := FieldsCount + 1; // index of the first FK dictionary encoded column
-            for K := 1 to DictFieldIds.Count() do begin
+            if not Masked then begin
                 FieldsCount += 1;
-                FieldIDList[FieldsCount] := DictFieldIds.Get(K);
-                FieldDataClassifed[FieldsCount] := false; // a classified column never reaches the dictionary group
+                FieldIDList[FieldsCount] := Tablefields."Field ID";
+                LoadFieldIds.Add(Tablefields."Field ID");
                 FieldAllEmpty[FieldsCount] := true;
-                DanglingFKCount[FieldsCount] := 0;
-                EnableFieldDict := true;
-                // One hashtable per parent, held in a list : the hot loop reaches it by index, so a cell
-                // costs one List.Get plus one hash of the bare value, and builds no string at all.
-                DictFileName := DictFileNames.Get(K);
-                if not DictIdxByName.Get(DictFileName, DictIdx) then begin
-                    ExpDictList.Add(DictRec.LoadExportDictionary(Archive, DictFileName, Thread."Thread No."));
-                    DictIdx := ExpDictList.Count();
-                    // Only a resolved dictionary is cached for the rest of the thread. An empty one is a
-                    // dictionary this thread has not filled yet : this table sentinels its column, but the
-                    // tables exported after the parent must get the real hashtable, not the empty one.
-                    if ExpDictList.Get(DictIdx).Count() > 0 then
-                        DictIdxByName.Set(DictFileName, DictIdx);
+                SameSrc[FieldsCount] := 0;
+                IsSameSrc[FieldsCount] := false;
+                IsPK := Tablefields."Part of Primary Key";
+                case Tablefields."Field Type" of
+                    Tablefields."Field Type"::Boolean:
+                        ColMode[FieldsCount] := 1;
+                    Tablefields."Field Type"::Integer, Tablefields."Field Type"::Option:
+                        if IsPK then
+                            ColMode[FieldsCount] := 3
+                        else
+                            ColMode[FieldsCount] := 2;
+                    Tablefields."Field Type"::BigInteger, Tablefields."Field Type"::Duration:
+                        if IsPK then
+                            ColMode[FieldsCount] := 5
+                        else
+                            ColMode[FieldsCount] := 4;
+                    Tablefields."Field Type"::Decimal:
+                        ColMode[FieldsCount] := 6;
+                    Tablefields."Field Type"::Date:
+                        // delta only pays on a key ; an unordered date only adds noise to its differences
+                        if IsPK then
+                            ColMode[FieldsCount] := 7
+                        else
+                            ColMode[FieldsCount] := 20;
+                    Tablefields."Field Type"::Time:
+                        ColMode[FieldsCount] := 8;
+                    Tablefields."Field Type"::DateTime:
+                        ColMode[FieldsCount] := 9;
+                    Tablefields."Field Type"::GUID, Tablefields."Field Type"::Media, Tablefields."Field Type"::MediaSet:
+                        ColMode[FieldsCount] := 10;
+                    Tablefields."Field Type"::DateFormula:
+                        ColMode[FieldsCount] := 16;
+                    Tablefields."Field Type"::RecordID:
+                        ColMode[FieldsCount] := 17;
+                    Tablefields."Field Type"::BLOB:
+                        ColMode[FieldsCount] := 18;
+                    Tablefields."Field Type"::TableFilter:
+                        ColMode[FieldsCount] := 19;
+                    else // Code, Text
+                        if FieldIsDict then
+                            ColMode[FieldsCount] := 14
+                        else
+                            if IsPK then
+                                ColMode[FieldsCount] := 12
+                            else
+                                ColMode[FieldsCount] := 13;
                 end;
-                FieldDictIdx[FieldsCount] := DictIdx;
-                if EnableColStore then
-                    ColumnOutStrArr[FieldsCount] := ColumnBlobArr[FieldsCount].CreateOutStream();
-            end;
-
-            OptFirstIdx := FieldsCount + 1; // index of the first option dictionary encoded column
-            for K := 1 to OptFieldIds.Count() do begin
-                FieldsCount += 1;
-                FieldIDList[FieldsCount] := OptFieldIds.Get(K);
-                FieldDataClassifed[FieldsCount] := false;
-                FieldAllEmpty[FieldsCount] := true;
-                DanglingFKCount[FieldsCount] := 0;
-                EnableOptDict := true;
-                // One slot per distinct dictionary : several columns of the table typed on the same
-                // enum share one ordinal array, and the hot loop reaches it by index.
-                DictFileName := OptFileNames.Get(K);
-                if not OptSlotByName.Get(DictFileName, OptSlotNo) then begin
-                    OptSlotNo := 0;
-                    if OptSlotCount < ArrayLen(OptOrdinals, 1) then begin
-                        OptSlotCount += 1;
-                        OptSlotMembers[OptSlotCount] := DictRec.LoadOptionOrdinals(Archive."Archive ID", DictFileName, OptLoad);
-                        for J := 1 to OptSlotMembers[OptSlotCount] do
-                            OptOrdinals[OptSlotCount, J] := OptLoad[J];
-                        OptSlotNo := OptSlotCount;
-                        OptSlotByName.Set(DictFileName, OptSlotNo);
+                // Codecs off : the plain layout of the kind (CARC.md §5). FK dictionaries (14) have their own option.
+                if not EnableCodecs then
+                    case ColMode[FieldsCount] of
+                        2, 3:
+                            ColMode[FieldsCount] := 21;
+                        4, 5:
+                            ColMode[FieldsCount] := 22;
+                        7:
+                            ColMode[FieldsCount] := 20;
+                        8:
+                            ColMode[FieldsCount] := 23;
+                        9:
+                            ColMode[FieldsCount] := 24;
+                        12, 13:
+                            ColMode[FieldsCount] := 11;
                     end;
+                case ColMode[FieldsCount] of
+                    13: // tabledict, one dictionary per chunk (reset bit) : no state across chunks, any thread imports any chunk
+                        begin
+                            LocDictCount += 1;
+                            LocSlot[FieldsCount] := LocDictList.Count() + 1;
+                            LocDictList.Add(NewLocDict());
+                            LocValList.Add(NewInlineValues());
+                            LocCount[FieldsCount] := 0;
+                        end;
+                    14: // FK archive dictionary : one hashtable per parent, reached by index from the hot loop
+                        begin
+                            DictFileName := Tablefields."Dictionary File Name";
+                            if not DictIdxByName.Get(DictFileName, DictIdx) then begin
+                                ExpDictList.Add(DictRec.LoadExportDictionary(Archive, DictFileName, Thread."Thread No."));
+                                DictIdx := ExpDictList.Count();
+                                // Only a resolved dictionary is cached : an empty one is not built yet (its parent is
+                                // this very table), the tables exported later must get the real hashtable.
+                                if ExpDictList.Get(DictIdx).Count() > 0 then
+                                    DictIdxByName.Set(DictFileName, DictIdx);
+                            end;
+                            FieldDictIdx[FieldsCount] := DictIdx;
+                        end;
                 end;
-                OptSlot[FieldsCount] := OptSlotNo;
-                // Slot 0 : past the slot cap, or a dictionary left out of the archive. Every cell then
-                // sentinels and carries its real ordinal inline, which the import already decodes.
-                if OptSlotNo = 0 then
-                    OptCount[FieldsCount] := 0
-                else
-                    OptCount[FieldsCount] := OptSlotMembers[OptSlotNo];
-                if EnableColStore then
-                    ColumnOutStrArr[FieldsCount] := ColumnBlobArr[FieldsCount].CreateOutStream();
             end;
+        until Tablefields.Next() = 0;
+        exit(FieldsCount > 0);
+    end;
 
-            if (FieldsCount = 0) then
-                exit;
+    /// <summary>The primary key column a dictionary holds is read by the export loop : planned dictionaries are filled from it.</summary>
+    local procedure SetupInlineDictionaries(var Archive: Record "TOO Pipou Archive"; var Table: Record "TOO Pipou Archive Tables")
+    begin
+        if not EnableArchiveDict then
+            exit;
+        if not InlineDictTables.ContainsKey(Table."Table ID") then
+            exit;
+        if not DictRec.GetInlineDictionaries(Archive."Archive ID", Table."Table ID", InlineFileNames, InlineFieldNos, InlineDedup) then
+            exit;
+        // Several companies : the same key value comes back once per company, the dictionary keeps it once
+        if Table.DataPerCompany and (EntityIds.Count() > 1) then
+            InlineDedup := true;
+        Clear(InlineValues);
+        InlineDictCount := InlineFileNames.Count();
+        if InlineDictCount > ArrayLen(InlineCapIdx) then
+            InlineDictCount := ArrayLen(InlineCapIdx);
+        InlineColumnMissing := false;
+        for K := 1 to InlineDictCount do begin
+            // A primary key field is never masked, so it is always a column
+            InlineCapIdx[K] := 0;
+            for I := 1 to FieldsCount do
+                if FieldIDList[I] = InlineFieldNos.Get(K) then
+                    InlineCapIdx[K] := I;
+            if InlineCapIdx[K] = 0 then
+                InlineColumnMissing := true;
+            InlineValues.Add(NewInlineValues()); // fresh instance : AL collections are reference types
         end;
-        #endregion
-
-        #region Inline FK dictionaries
-        // The primary key column a dictionary holds is already read by the export loop below : the dictionaries
-        // planned on this table are filled from it, instead of costing a dedicated read of the table before any
-        // export starts. Column oriented and full exports only : a differential export reads a filtered subset of
-        // the parent, which would leave holes in the ordinals.
-        if EnableArchiveDict then begin
+        // A planned column that this table does not export : leave the whole table to PublishPendingDictionaries
+        if InlineColumnMissing then
             InlineDictCount := 0;
-            if InlineDictTables.ContainsKey(Table."Table ID") and EnableColStore then
-                if DictRec.GetInlineDictionaries(Archive."Archive ID", Table."Table ID", InlineFileNames, InlineFieldNos, InlineDedup) then begin
-                    Clear(InlineValues);
-                    InlineDictCount := InlineFileNames.Count();
-                    if InlineDictCount > ArrayLen(InlineCapIdx) then
-                        InlineDictCount := ArrayLen(InlineCapIdx);
-                    InlineColumnMissing := false;
-                    for K := 1 to InlineDictCount do begin
-                        // A primary key field is never dropped as classified, so it is always in the plain column group
-                        InlineCapIdx[K] := 0;
-                        for I := 1 to FieldsCount do
-                            if FieldIDList[I] = InlineFieldNos.Get(K) then
-                                InlineCapIdx[K] := I;
-                        if InlineCapIdx[K] = 0 then
-                            InlineColumnMissing := true;
-                        InlineValues.Add(NewInlineValues()); // fresh instance : AL collections are reference types
+    end;
+
+    /// <summary>
+    /// Refines the column plan from the first rows of the table (CARC.md §10.1 "decided once per table from the schema
+    /// and the first rows") : front for the text columns sorted like the key, sameAs for the columns equal to an
+    /// earlier one on most rows. Decided once, kept for every chunk and company of the table.
+    /// </summary>
+    local procedure PlanFromSample(var Archive: Record "TOO Pipou Archive"; var Table: Record "TOO Pipou Archive Tables")
+    var
+        SampleCol: array[200] of Integer;  // sampled column -> column index (FieldRefArr)
+        SampleGrp: array[200] of Integer;  // value kind : 1 dec, 2 datetime, 3 guid, 4 text
+        SampleNE: array[200] of Integer;   // non empty rows of the sample
+        SampleRole: array[200] of Integer; // 0 none, 1 sameAs source, 2 sameAs target
+        PairA: array[1000] of Integer;
+        PairB: array[1000] of Integer;
+        PairScore: array[1000] of Integer;
+        SampleDec: Decimal;
+        SampleDT: DateTime;
+        SampleGuid: Guid;
+        SampleText: Text;
+        SamplePrev: Text;
+        Best, C, CA, CB, Checked, E, Eq, EqNE, Hits, L, M, P, PairCount, R, Rows, SampleCount, Shared, Total : Integer;
+    begin
+        // Codecs off : no front, no sameAs
+        if not EnableCodecs then
+            exit;
+        // Small tables : the read and the pair search cost more than the few bytes they could save
+        if Table."No. of Records" < 1000 then
+            exit;
+        // Candidates : the kinds where sameAs or front measured a gain. The SystemId is unique per record, never
+        // equal to another column of its own row.
+        SampleCount := 0;
+        for C := 1 to FieldsCount do
+            if (ColMode[C] in [6, 9, 10, 11, 12, 13, 14]) and (FieldIDList[C] <> SystemIdFieldNo()) then
+                if SampleCount < ArrayLen(SampleCol) then begin
+                    SampleCount += 1;
+                    SampleCol[SampleCount] := C;
+                    case ColMode[C] of
+                        6:
+                            SampleGrp[SampleCount] := 1;
+                        9:
+                            SampleGrp[SampleCount] := 2;
+                        10:
+                            SampleGrp[SampleCount] := 3;
+                        else
+                            SampleGrp[SampleCount] := 4;
                     end;
-                    // A planned column that this table does not export : leave the whole table to PublishPendingDictionaries
-                    if InlineColumnMissing then
-                        InlineDictCount := 0;
                 end;
-        end;
-        #endregion
+        if SampleCount = 0 then
+            exit;
 
-        #region Export Records
-        RecRef.ReadIsolation := RecRef.ReadIsolation::ReadUncommitted;
-        if RecRef.FindSet(false) then begin
-            // Pre-cache field references for hot path
-            for I := 1 to FieldsCount do begin
-                FieldRefArr[I] := RecRef.Field(FieldIDList[I]);
-                // Type is constant per column : read it once here instead of one FieldRef interop read per record
-                FieldRefTypeArr[I] := FieldRefArr[I].Type;
-            end;
-            // Create First file chunk
-            TableChunkNo := 1;
-            LastThreadUpdateDT := CurrentDateTime;
-            CreateChunk(Archive, EnableColStore, Table, TableChunkNo, 0, FieldsCount);
-            case EnableColStore of
-                true:
-                    if (Archive.ClassifiedDataHandling = Archive.ClassifiedDataHandling::Keep) then
-                        #region Col+Keep
-                        // COLUMN ORIENTED + KEEP ALL
-                        repeat
-                            // Chunk/Progress handling (every 500 Rec + every 1s)
-                            if (UnCheckedPos >= 1000) then begin
-                                TableRecPos += UnCheckedPos;
-                                ThreadRecProceed += UnCheckedPos;
-                                UnCheckedPos := 0;
-
-                                // Thread progression (Time based)
-                                if CurrentDateTime - LastThreadUpdateDT > 1000 then begin
-                                    UpdateThreadProgress(Thread, Table."Table Name", Round(TableRecPos / Table."No. of Records" * 100, 1, '<'), ThreadRecProceed);
-                                    LastThreadUpdateDT := CurrentDateTime;
-                                end;
-                                // Chunk Max Size check
-                                if CheckChunkMaxSizeForClosure(Archive."Chunk Max Size", FieldsCount, EnableColStore) then begin
-                                    // Detect empty text field using shared dict (if only 0 bytes (1 byte per record) = all empty
-                                    CloseChunk(Thread, Archive, EnableColStore, Table, FieldsCount, FieldIDList, FieldAllEmpty, TableRecPos);
-                                    TableChunkNo += 1;
-                                    CreateChunk(Archive, EnableColStore, Table, TableChunkNo, TableRecPos, FieldsCount);
-                                end;
-                            end;
-
-                            // Fields
-                            // Plain columns only : the FK and option dictionary groups are grouped after them and are
-                            // written by the encoding loops below. Running to FieldsCount here wrote the literal value
-                            // into those columns first, and the ordinal was then appended to the same stream.
-                            for I := 1 to DictFirstIdx - 1 do
-                                case FieldRefTypeArr[I] of
-                                    FieldType::Option,
-                                    FieldType::Integer:
-                                        begin
-                                            ColumnOutStrArr[I].Write(FieldRefArr[I].Value);
-                                            if FieldAllEmpty[I] then
-                                                if FieldRefArr[I].Value <> DefIntFieldRef.Value then
-                                                    FieldAllEmpty[I] := false;
-                                        end;
-
-                                    FieldType::Text:
-                                        begin
-                                            ColumnOutStrArr[I].Write(FieldRefArr[I].Value);
-                                            if FieldAllEmpty[I] then
-                                                if FieldRefArr[I].Value <> DefTextFieldRef.Value then
-                                                    FieldAllEmpty[I] := false;
-                                        end;
-
-                                    FieldType::Code:
-                                        begin
-                                            ColumnOutStrArr[I].Write(FieldRefArr[I].Value);
-                                            if FieldAllEmpty[I] then
-                                                if FieldRefArr[I].Value <> DefCodeFieldRef.Value then
-                                                    FieldAllEmpty[I] := false;
-                                        end;
-
-                                    FieldType::Date:
-                                        begin
-                                            ColumnOutStrArr[I].Write(FieldRefArr[I].Value);
-                                            if FieldAllEmpty[I] then
-                                                if FieldRefArr[I].Value <> DefDateFieldRef.Value then
-                                                    FieldAllEmpty[I] := false;
-                                        end;
-
-                                    FieldType::DateTime:
-                                        begin
-                                            ColumnOutStrArr[I].Write(FieldRefArr[I].Value);
-                                            if FieldAllEmpty[I] then
-                                                if FieldRefArr[I].Value <> DefDateTimeFieldRef.Value then
-                                                    FieldAllEmpty[I] := false;
-                                        end;
-
-                                    FieldType::Boolean:
-                                        begin
-                                            EvalBool := FieldRefArr[I].Value;
-                                            if EvalBool then begin
-                                                ColumnOutStrArr[I].Write(OneByte);
-                                                FieldAllEmpty[I] := false;
-                                            end else
-                                                ColumnOutStrArr[I].Write(ZeroByte);
-                                        end;
-
-                                    FieldType::Decimal:
-                                        begin
-                                            ColumnOutStrArr[I].Write(FieldRefArr[I].Value);
-                                            if FieldAllEmpty[I] then
-                                                if FieldRefArr[I].Value <> DefDecFieldRef.Value then
-                                                    FieldAllEmpty[I] := false;
-                                        end;
-
-                                    FieldType::Guid:
-                                        begin
-                                            ColumnOutStrArr[I].Write(FieldRefArr[I].Value);
-                                            if FieldAllEmpty[I] then
-                                                if not IsNullGuid(FieldRefArr[I].Value) then
-                                                    FieldAllEmpty[I] := false;
-                                        end;
-
-                                    FieldType::Duration:
-                                        begin
-                                            ColumnOutStrArr[I].Write(FieldRefArr[I].Value);
-                                            if FieldAllEmpty[I] then
-                                                if (FieldRefArr[I].Value <> DefDurFieldRef.Value) then
-                                                    FieldAllEmpty[I] := false;
-                                        end;
-
-                                    FieldType::Time:
-                                        begin
-                                            ColumnOutStrArr[I].Write(FieldRefArr[I].Value);
-                                            if FieldAllEmpty[I] then
-                                                if (FieldRefArr[I].Value <> DefTimeFieldRef.Value) then
-                                                    FieldAllEmpty[I] := false;
-                                        end;
-
-                                    FieldType::DateFormula:
-                                        begin
-                                            ColumnOutStrArr[I].Write(Format(FieldRefArr[I].Value, 0, 9));
-                                            if FieldAllEmpty[I] then
-                                                if (FieldRefArr[I].Value <> DefDateFormulaFieldRef.Value) then
-                                                    FieldAllEmpty[I] := false;
-                                        end;
-
-                                    FieldType::RecordId:
-
-                                        // Must use in try function because uninstalled table ref throw runtime error
-                                        if TryFormatRecID(FieldRefArr[I], EvalText) then begin
-                                            ColumnOutStrArr[I].Write(EvalText);
-                                            if FieldAllEmpty[I] then
-                                                if FieldRefArr[I].Value <> DefRecIDFieldRef.Value then
-                                                    FieldAllEmpty[I] := false;
-                                        end else
-                                            ColumnOutStrArr[I].Write('');
-
-                                    FieldType::Blob:
-                                        // 0 byte written = empty blob
-                                        if BlobMgt.ExportBlobFieldBinary(FieldRefArr[I], ColumnOutStrArr[I], BlobMaxSize) <> 0 then
-                                            FieldAllEmpty[I] := false;
-
-                                    FieldType::Media:
-                                        begin
-                                            if not (IsNullGuid(FieldRefArr[I].Value)) then begin
-                                                BlobMgt.ExportMediaFieldBinary(FieldRefArr[I].Value, ColumnOutStrArr[I]);
-                                                FieldAllEmpty[I] := false;
-                                            end else
-                                                ColumnOutStrArr[I].Write(0);
-                                        end;
-
-                                    FieldType::MediaSet:
-                                        begin
-                                            if not (IsNullGuid(FieldRefArr[I].Value)) then begin
-                                                BlobMgt.ExportMediaSetFieldBinary(FieldRefArr[I].Value, ColumnOutStrArr[I]);
-                                                FieldAllEmpty[I] := false;
-                                            end else
-                                                ColumnOutStrArr[I].Write(0);
-                                        end;
-
-                                    FieldType::BigInteger:
-                                        begin
-                                            ColumnOutStrArr[I].Write(FieldRefArr[I].Value);
-                                            if FieldAllEmpty[I] then
-                                                if (FieldRefArr[I].Value <> DefBigIntFieldRef.Value) then
-                                                    FieldAllEmpty[I] := false;
-                                        end;
+        // First rows of the first company holding some, every value as text ('' = empty value of its kind)
+        E := 0;
+        Rows := 0;
+        while (Rows = 0) and (E < TableEntityCount) do begin
+            E += 1;
+            if Table.DataPerCompany then
+                OpenEntity(Table, EntityNames.Get(E), false)
+            else
+                OpenEntity(Table, Archive."Exported From Company", false);
+            if RecRef.FindSet(false) then
+                repeat
+                    Rows += 1;
+                    for C := 1 to SampleCount do
+                        case SampleGrp[C] of
+                            1:
+                                begin
+                                    SampleDec := FieldRefArr[SampleCol[C]].Value;
+                                    if SampleDec = 0 then
+                                        SampleVal[C, Rows] := ''
                                     else
-                                        Error('Field type unsupported for binary writting : %1', FieldRefTypeArr[I]); // Unknown data type ?
+                                        SampleVal[C, Rows] := Format(SampleDec, 0, 9);
                                 end;
-
-                            #region FK dict (Col+Keep)
-                            // Dictionary encoded columns are grouped at the end of the index space, so neither loop
-                            // pays a per field test.
-                            if EnableArchiveDict then begin
-
-                                if EnableFieldDict then
-                                    for I := DictFirstIdx to OptFirstIdx - 1 do begin
-
-                                        // Blank is ordinal 0 and must be tested explicitly : most FK columns are mostly
-                                        // blank, and no parent holds a blank primary key, so a lookup would sentinel them all.
-                                        EvalDictText := FieldRefArr[I].Value;
-                                        if EvalDictText = '' then
-                                            EvalDictOrd := 0
-                                        else begin
-                                            // Blanks never touch the list
-                                            if not ExpDictList.Get(FieldDictIdx[I]).Get(EvalDictText, EvalDictOrd) then
-                                                EvalDictOrd := -1; // dangling FK : BC does not always enforce integrity on historical data
-                                                                   // Ordinal or inline literal, the column carries data either way : leaving it
-                                                                   // flagged empty would have CloseChunk drop it.
-                                            FieldAllEmpty[I] := false;
-                                        end;
-                                        if EvalDictOrd < 0 then
-                                            ColumnOutStrArr[I].Write(SentinelByte)
-                                        else begin
-                                            EvalDictByte := EvalDictOrd;
-                                            ColumnOutStrArr[I].Write(EvalDictByte);
-                                        end;
-
-                                        if EvalDictOrd < 0 then begin
-                                            ColumnOutStrArr[I].Write(EvalDictText); // sentinel : literal inline
-                                            DanglingFKCount[I] += 1;
-                                        end;
-                                    end;
-                                #endregion
-
-                                #region Option dict (Col+Keep)
-                                // Enum ordinals packed to a dense byte. The member scan is inlined here on purpose :
-                                // a helper call or a hashtable lookup would cross the interop boundary once per cell,
-                                // which costs more than walking the handful of members an encoded enum holds.
-                                if EnableOptDict then
-                                    for I := OptFirstIdx to FieldsCount do begin
-                                        EvalOptOrd := FieldRefArr[I].Value;
-                                        EvalOptDense := 0;
-                                        J := 1;
-                                        while J <= OptCount[I] do begin
-                                            if OptOrdinals[OptSlot[I], J] = EvalOptOrd then begin
-                                                EvalOptDense := J;
-                                                J := OptCount[I]; // found : the increment below ends the scan
-                                            end;
-                                            J += 1;
-                                        end;
-                                        if EvalOptDense = 0 then begin
-                                            // Not a declared member : a value left behind by a removed enum value, or
-                                            // a column past the slot cap. Real ordinal inline, same shape as the FK dict.
-                                            ColumnOutStrArr[I].Write(SentinelByte);
-                                            ColumnOutStrArr[I].Write(EvalOptOrd);
-                                        end else begin
-                                            EvalOptByte := EvalOptDense - 1;
-                                            ColumnOutStrArr[I].Write(EvalOptByte);
-                                        end;
-                                        // Same empty test as the plain Option column : 0 is the BC default ordinal
-                                        if FieldAllEmpty[I] then
-                                            if EvalOptOrd <> 0 then
-                                                FieldAllEmpty[I] := false;
-                                    end;
-                                #endregion
-
-                                #region Inline dict capture (Col+Keep)
-                                // Primary key order is the contract between export and import : this loop reads the
-                                // parent in that order, so the ordinals come out exactly as a dedicated read would.
-                                if InlineDictCount > 0 then
-                                    for K := 1 to InlineDictCount do begin
-                                        EvalDictText := FieldRefArr[InlineCapIdx[K]].Value;
-                                        // A primary key column that is not the whole key repeats : only the distinct
-                                        // values are kept, the ordinals still come out of the stream. Linear Contains
-                                        // rather than a seen-set : a dictionary parent is capped at 253 rows.
-                                        if InlineDedup then begin
-                                            if (EvalDictText <> '') and not InlineValues.Get(K).Contains(EvalDictText) then
-                                                InlineValues.Get(K).Add(EvalDictText);
-                                        end else
-                                            InlineValues.Get(K).Add(EvalDictText);
-                                    end;
-                            end;
-                            #endregion
-
-                            UnCheckedPos += 1;
-                        until RecRef.Next() = 0
-                    #endregion
-                    else
-                        #region Col+NotClass
-                        // COLUMN ORIENTED + NOT CLASSIFIED
-                        repeat
-                            // Chunk/Progress handling (every 1000 Rec + every 1s)
-                            if (UnCheckedPos >= 1000) then begin
-                                TableRecPos += UnCheckedPos;
-                                ThreadRecProceed += UnCheckedPos;
-                                UnCheckedPos := 0;
-
-                                // Thread progression (Time based)
-                                if CurrentDateTime - LastThreadUpdateDT > 1000 then begin
-                                    UpdateThreadProgress(Thread, Table."Table Name", Round(TableRecPos / Table."No. of Records" * 100, 1, '<'), ThreadRecProceed);
-                                    LastThreadUpdateDT := CurrentDateTime;
-                                end;
-                                // Chunk Max Size check
-                                if CheckChunkMaxSizeForClosure(Archive."Chunk Max Size", FieldsCount, EnableColStore) then begin
-                                    CloseChunk(Thread, Archive, EnableColStore, Table, FieldsCount, FieldIDList, FieldAllEmpty, TableRecPos);
-                                    TableChunkNo += 1;
-                                    CreateChunk(Archive, EnableColStore, Table, TableChunkNo, TableRecPos, FieldsCount);
-                                end;
-                            end;
-
-                            // Fields
-                            // Plain columns only : same grouping as the Col+Keep branch, the dictionary columns are
-                            // written by the encoding loops below and must not be written literally here first.
-                            for I := 1 to DictFirstIdx - 1 do
-                                // Classified columns are a minority : keep the call there, inline only the value path
-                                if FieldDataClassifed[I] then
-                                    WriteBinaryEmptyField(FieldRefTypeArr[I], ColumnOutStrArr[I]) // in hot loop but unpoplar field - keep local procedure for readability
-                                else
-                                    case FieldRefTypeArr[I] of
-                                        FieldType::Option,
-                                        FieldType::Integer:
-                                            begin
-                                                ColumnOutStrArr[I].Write(FieldRefArr[I].Value);
-                                                if FieldAllEmpty[I] then
-                                                    if FieldRefArr[I].Value <> DefIntFieldRef.Value then
-                                                        FieldAllEmpty[I] := false;
-                                            end;
-
-                                        FieldType::Text:
-                                            begin
-                                                ColumnOutStrArr[I].Write(FieldRefArr[I].Value);
-                                                if FieldAllEmpty[I] then
-                                                    if FieldRefArr[I].Value <> DefTextFieldRef.Value then
-                                                        FieldAllEmpty[I] := false;
-                                            end;
-
-                                        FieldType::Code:
-                                            begin
-                                                ColumnOutStrArr[I].Write(FieldRefArr[I].Value);
-                                                if FieldAllEmpty[I] then
-                                                    if FieldRefArr[I].Value <> DefCodeFieldRef.Value then
-                                                        FieldAllEmpty[I] := false;
-                                            end;
-
-                                        FieldType::Date:
-                                            begin
-                                                ColumnOutStrArr[I].Write(FieldRefArr[I].Value);
-                                                if FieldAllEmpty[I] then
-                                                    if FieldRefArr[I].Value <> DefDateFieldRef.Value then
-                                                        FieldAllEmpty[I] := false;
-                                            end;
-
-                                        FieldType::DateTime:
-                                            begin
-                                                ColumnOutStrArr[I].Write(FieldRefArr[I].Value);
-                                                if FieldAllEmpty[I] then
-                                                    if FieldRefArr[I].Value <> DefDateTimeFieldRef.Value then
-                                                        FieldAllEmpty[I] := false;
-                                            end;
-
-                                        FieldType::Boolean:
-                                            begin
-                                                EvalBool := FieldRefArr[I].Value;
-                                                if EvalBool then begin
-                                                    ColumnOutStrArr[I].Write(OneByte);
-                                                    FieldAllEmpty[I] := false;
-                                                end else
-                                                    ColumnOutStrArr[I].Write(ZeroByte);
-                                            end;
-
-                                        FieldType::Decimal:
-                                            begin
-                                                ColumnOutStrArr[I].Write(FieldRefArr[I].Value);
-                                                if FieldAllEmpty[I] then
-                                                    if FieldRefArr[I].Value <> DefDecFieldRef.Value then
-                                                        FieldAllEmpty[I] := false;
-                                            end;
-
-                                        FieldType::Guid:
-                                            begin
-                                                ColumnOutStrArr[I].Write(FieldRefArr[I].Value);
-                                                if FieldAllEmpty[I] then
-                                                    if not IsNullGuid(FieldRefArr[I].Value) then
-                                                        FieldAllEmpty[I] := false;
-                                            end;
-
-                                        FieldType::Duration:
-                                            begin
-                                                ColumnOutStrArr[I].Write(FieldRefArr[I].Value);
-                                                if FieldAllEmpty[I] then
-                                                    if (FieldRefArr[I].Value <> DefDurFieldRef.Value) then
-                                                        FieldAllEmpty[I] := false;
-                                            end;
-
-                                        FieldType::Time:
-                                            begin
-                                                ColumnOutStrArr[I].Write(FieldRefArr[I].Value);
-                                                if FieldAllEmpty[I] then
-                                                    if (FieldRefArr[I].Value <> DefTimeFieldRef.Value) then
-                                                        FieldAllEmpty[I] := false;
-                                            end;
-
-                                        FieldType::DateFormula:
-                                            begin
-                                                ColumnOutStrArr[I].Write(Format(FieldRefArr[I].Value, 0, 9));
-                                                if FieldAllEmpty[I] then
-                                                    if (FieldRefArr[I].Value <> DefDateFormulaFieldRef.Value) then
-                                                        FieldAllEmpty[I] := false;
-                                            end;
-
-                                        FieldType::RecordId:
-
-                                            // Must use in try function because uninstalled table ref throw runtime error
-                                            if TryFormatRecID(FieldRefArr[I], EvalText) then begin
-                                                ColumnOutStrArr[I].Write(EvalText);
-                                                if FieldAllEmpty[I] then
-                                                    if FieldRefArr[I].Value <> DefRecIDFieldRef.Value then
-                                                        FieldAllEmpty[I] := false;
-                                            end else
-                                                ColumnOutStrArr[I].Write('');
-
-                                        FieldType::Blob:
-                                            // 0 byte written = empty blob
-                                            if BlobMgt.ExportBlobFieldBinary(FieldRefArr[I], ColumnOutStrArr[I], BlobMaxSize) <> 0 then
-                                                FieldAllEmpty[I] := false;
-
-                                        FieldType::Media:
-                                            begin
-                                                if not (IsNullGuid(FieldRefArr[I].Value)) then begin
-                                                    BlobMgt.ExportMediaFieldBinary(FieldRefArr[I].Value, ColumnOutStrArr[I]);
-                                                    FieldAllEmpty[I] := false;
-                                                end else
-                                                    ColumnOutStrArr[I].Write(0);
-                                            end;
-
-                                        FieldType::MediaSet:
-                                            begin
-                                                if not (IsNullGuid(FieldRefArr[I].Value)) then begin
-                                                    BlobMgt.ExportMediaSetFieldBinary(FieldRefArr[I].Value, ColumnOutStrArr[I]);
-                                                    FieldAllEmpty[I] := false;
-                                                end else
-                                                    ColumnOutStrArr[I].Write(0);
-                                            end;
-
-                                        FieldType::BigInteger:
-                                            begin
-                                                ColumnOutStrArr[I].Write(FieldRefArr[I].Value);
-                                                if FieldAllEmpty[I] then
-                                                    if (FieldRefArr[I].Value <> DefBigIntFieldRef.Value) then
-                                                        FieldAllEmpty[I] := false;
-                                            end;
-                                        else
-                                            Error('Field type unsupported for binary writting : %1', FieldRefTypeArr[I]); // Unknown data type ?
-                                    end;
-
-                            #region FK dict (Col+NotClass)
-                            // Same encoding as the Col+Keep branch above. A dictionary column is never a dropped
-                            // classified column, so this loop needs no classification test either.
-                            if EnableArchiveDict then begin
-                                if EnableFieldDict then
-                                    for I := DictFirstIdx to OptFirstIdx - 1 do begin
-                                        EvalDictText := FieldRefArr[I].Value;
-                                        if EvalDictText = '' then
-                                            EvalDictOrd := 0 // blank : ordinal 0, never looked up
-                                        else begin
-                                            if not ExpDictList.Get(FieldDictIdx[I]).Get(EvalDictText, EvalDictOrd) then
-                                                EvalDictOrd := -1; // dangling FK
-                                            FieldAllEmpty[I] := false; // ordinal or inline literal : the column is not empty
-                                        end;
-                                        if EvalDictOrd < 0 then
-                                            ColumnOutStrArr[I].Write(SentinelByte)
-                                        else begin
-                                            EvalDictByte := EvalDictOrd;
-                                            ColumnOutStrArr[I].Write(EvalDictByte);
-                                        end;
-
-                                        if EvalDictOrd < 0 then begin
-                                            ColumnOutStrArr[I].Write(EvalDictText); // sentinel : literal inline
-                                            DanglingFKCount[I] += 1;
-                                        end;
-                                    end;
-                                #endregion
-
-                                #region Option dict (Col+NotClass)
-                                // Same encoding as the Col+Keep branch above. An option dictionary column is never a
-                                // dropped classified column, so this loop needs no classification test either.
-                                if EnableOptDict then
-                                    for I := OptFirstIdx to FieldsCount do begin
-                                        EvalOptOrd := FieldRefArr[I].Value;
-                                        EvalOptDense := 0;
-                                        J := 1;
-                                        while J <= OptCount[I] do begin
-                                            if OptOrdinals[OptSlot[I], J] = EvalOptOrd then begin
-                                                EvalOptDense := J;
-                                                J := OptCount[I]; // found : the increment below ends the scan
-                                            end;
-                                            J += 1;
-                                        end;
-                                        if EvalOptDense = 0 then begin
-                                            ColumnOutStrArr[I].Write(SentinelByte);
-                                            ColumnOutStrArr[I].Write(EvalOptOrd); // not a declared member : real ordinal inline
-                                        end else begin
-                                            EvalOptByte := EvalOptDense - 1;
-                                            ColumnOutStrArr[I].Write(EvalOptByte);
-                                        end;
-                                        if FieldAllEmpty[I] then
-                                            if EvalOptOrd <> 0 then
-                                                FieldAllEmpty[I] := false;
-                                    end;
-                                #endregion
-
-                                #region Inline dict capture (Col+NotClass)
-                                // Same capture as the Col+Keep branch : a primary key column is never a dropped
-                                // classified column, so the values here are the real ones either way.
-                                if InlineDictCount > 0 then
-                                    for K := 1 to InlineDictCount do begin
-                                        EvalDictText := FieldRefArr[InlineCapIdx[K]].Value;
-                                        if InlineDedup then begin
-                                            if (EvalDictText <> '') and not InlineValues.Get(K).Contains(EvalDictText) then
-                                                InlineValues.Get(K).Add(EvalDictText);
-                                        end else
-                                            InlineValues.Get(K).Add(EvalDictText);
-                                    end;
-                            end;
-                            #endregion
-
-                            UnCheckedPos += 1;
-                        until RecRef.Next() = 0;
-                #endregion
-                false:
-                    #region Row+Keep
-                    // ROW ORIENTED + KEEP ALL
-                    if (Archive.ClassifiedDataHandling = Archive.ClassifiedDataHandling::Keep) then
-                        repeat
-                            // Chunk/Progress handling (every 1000 Rec + every 1s)
-                            if (UnCheckedPos >= 1000) then begin
-                                TableRecPos += UnCheckedPos;
-                                ThreadRecProceed += UnCheckedPos;
-                                UnCheckedPos := 0;
-
-                                // Thread progression (Time based)
-                                if CurrentDateTime - LastThreadUpdateDT > 1000 then begin
-                                    UpdateThreadProgress(Thread, Table."Table Name", Round(TableRecPos / Table."No. of Records" * 100, 1, '<'), ThreadRecProceed);
-                                    LastThreadUpdateDT := CurrentDateTime;
-                                end;
-                                // Chunk Max Size check
-                                if CheckChunkMaxSizeForClosure(Archive."Chunk Max Size", FieldsCount, EnableColStore) then begin
-                                    CloseChunk(Thread, Archive, EnableColStore, Table, FieldsCount, FieldIDList, FieldAllEmpty, TableRecPos);
-                                    TableChunkNo += 1;
-                                    CreateChunk(Archive, EnableColStore, Table, TableChunkNo, TableRecPos, FieldsCount);
-                                end;
-                            end;
-
-                            // Fields
-                            for I := 1 to FieldsCount do
-                                case FieldRefTypeArr[I] of
-                                    FieldType::Option,
-                                    FieldType::Integer:
-                                        begin
-                                            ChunkOutStr.Write(FieldRefArr[I].Value);
-                                            if FieldAllEmpty[I] then
-                                                if FieldRefArr[I].Value <> DefIntFieldRef.Value then
-                                                    FieldAllEmpty[I] := false;
-                                        end;
-
-                                    FieldType::Text:
-                                        begin
-                                            ChunkOutStr.Write(FieldRefArr[I].Value);
-                                            if FieldAllEmpty[I] then
-                                                if FieldRefArr[I].Value <> DefTextFieldRef.Value then
-                                                    FieldAllEmpty[I] := false;
-                                        end;
-
-                                    FieldType::Code:
-                                        begin
-                                            ChunkOutStr.Write(FieldRefArr[I].Value);
-                                            if FieldAllEmpty[I] then
-                                                if FieldRefArr[I].Value <> DefCodeFieldRef.Value then
-                                                    FieldAllEmpty[I] := false;
-                                        end;
-
-                                    FieldType::Date:
-                                        begin
-                                            ChunkOutStr.Write(FieldRefArr[I].Value);
-                                            if FieldAllEmpty[I] then
-                                                if FieldRefArr[I].Value <> DefDateFieldRef.Value then
-                                                    FieldAllEmpty[I] := false;
-                                        end;
-
-                                    FieldType::DateTime:
-                                        begin
-                                            ChunkOutStr.Write(FieldRefArr[I].Value);
-                                            if FieldAllEmpty[I] then
-                                                if FieldRefArr[I].Value <> DefDateTimeFieldRef.Value then
-                                                    FieldAllEmpty[I] := false;
-                                        end;
-
-                                    FieldType::Boolean:
-                                        begin
-                                            EvalBool := FieldRefArr[I].Value;
-                                            if EvalBool then begin
-                                                ChunkOutStr.Write(OneByte);
-                                                FieldAllEmpty[I] := false;
-                                            end else
-                                                ChunkOutStr.Write(ZeroByte);
-                                        end;
-
-                                    FieldType::Decimal:
-                                        begin
-                                            ChunkOutStr.Write(FieldRefArr[I].Value);
-                                            if FieldAllEmpty[I] then
-                                                if FieldRefArr[I].Value <> DefDecFieldRef.Value then
-                                                    FieldAllEmpty[I] := false;
-                                        end;
-
-                                    FieldType::Guid:
-                                        begin
-                                            ChunkOutStr.Write(FieldRefArr[I].Value);
-                                            if FieldAllEmpty[I] then
-                                                if not IsNullGuid(FieldRefArr[I].Value) then
-                                                    FieldAllEmpty[I] := false;
-                                        end;
-
-                                    FieldType::Duration:
-                                        begin
-                                            ChunkOutStr.Write(FieldRefArr[I].Value);
-                                            if FieldAllEmpty[I] then
-                                                if (FieldRefArr[I].Value <> DefDurFieldRef.Value) then
-                                                    FieldAllEmpty[I] := false;
-                                        end;
-
-                                    FieldType::Time:
-                                        begin
-                                            ChunkOutStr.Write(FieldRefArr[I].Value);
-                                            if FieldAllEmpty[I] then
-                                                if (FieldRefArr[I].Value <> DefTimeFieldRef.Value) then
-                                                    FieldAllEmpty[I] := false;
-                                        end;
-
-                                    FieldType::DateFormula:
-                                        begin
-                                            ChunkOutStr.Write(Format(FieldRefArr[I].Value, 0, 9));
-                                            if FieldAllEmpty[I] then
-                                                if (FieldRefArr[I].Value <> DefDateFormulaFieldRef.Value) then
-                                                    FieldAllEmpty[I] := false;
-                                        end;
-
-                                    FieldType::RecordId:
-
-                                        // Must use in try function because uninstalled table ref throw runtime error
-                                        if TryFormatRecID(FieldRefArr[I], EvalText) then begin
-                                            ChunkOutStr.Write(EvalText);
-                                            if FieldAllEmpty[I] then
-                                                if FieldRefArr[I].Value <> DefRecIDFieldRef.Value then
-                                                    FieldAllEmpty[I] := false;
-                                        end else
-                                            ChunkOutStr.Write('');
-
-                                    FieldType::Blob:
-                                        // 0 byte written = empty blob
-                                        if BlobMgt.ExportBlobFieldBinary(FieldRefArr[I], ChunkOutStr, BlobMaxSize) <> 0 then
-                                            FieldAllEmpty[I] := false;
-
-                                    FieldType::Media:
-                                        begin
-                                            BlobMgt.ExportMediaFieldBinary(FieldRefArr[I].Value, ChunkOutStr);
-                                            if FieldAllEmpty[I] then
-                                                if not (IsNullGuid(FieldRefArr[I].Value)) then
-                                                    FieldAllEmpty[I] := false;
-                                        end;
-
-                                    FieldType::MediaSet:
-                                        begin
-                                            BlobMgt.ExportMediaSetFieldBinary(FieldRefArr[I].Value, ChunkOutStr);
-                                            if FieldAllEmpty[I] then
-                                                if not IsNullGuid(FieldRefArr[I].Value) then
-                                                    FieldAllEmpty[I] := false;
-                                        end;
-
-                                    FieldType::BigInteger:
-                                        begin
-                                            ChunkOutStr.Write(FieldRefArr[I].Value);
-                                            if FieldAllEmpty[I] then
-                                                if (FieldRefArr[I].Value <> DefBigIntFieldRef.Value) then
-                                                    FieldAllEmpty[I] := false;
-                                        end;
+                            2:
+                                begin
+                                    SampleDT := FieldRefArr[SampleCol[C]].Value;
+                                    if SampleDT = 0DT then
+                                        SampleVal[C, Rows] := ''
                                     else
-                                        Error('Field type unsupported for binary writting : %1', FieldRefTypeArr[I]); // Unknown data type ?
+                                        SampleVal[C, Rows] := Format(SampleDT, 0, 9);
                                 end;
-                            //if not WriteFieldBinaryData(ChunkOutStr, FieldRefArr[I], FieldRefTypeArr[I]) then
-                            //    FieldAllEmpty[I] := false;
-
-                            UnCheckedPos += 1;
-                        until RecRef.Next() = 0
-                    #endregion
-                    else
-                        #region Row+Drop
-                        // ROW ORIENTED + NOT CLASSIFIED
-                        repeat
-                            // Chunk/Progress handling (every 1000 Rec + every 1s)
-                            if (UnCheckedPos >= 1000) then begin
-                                TableRecPos += UnCheckedPos;
-                                ThreadRecProceed += UnCheckedPos;
-                                UnCheckedPos := 0;
-
-                                // Thread progression (Time based)
-                                if CurrentDateTime - LastThreadUpdateDT > 1000 then begin
-                                    UpdateThreadProgress(Thread, Table."Table Name", Round(TableRecPos / Table."No. of Records" * 100, 1, '<'), ThreadRecProceed);
-                                    LastThreadUpdateDT := CurrentDateTime;
+                            3:
+                                begin
+                                    SampleGuid := FieldRefArr[SampleCol[C]].Value;
+                                    if IsNullGuid(SampleGuid) then
+                                        SampleVal[C, Rows] := ''
+                                    else
+                                        SampleVal[C, Rows] := Format(SampleGuid);
                                 end;
-                                // Chunk Max Size check
-                                if CheckChunkMaxSizeForClosure(Archive."Chunk Max Size", FieldsCount, EnableColStore) then begin
-                                    CloseChunk(Thread, Archive, EnableColStore, Table, FieldsCount, FieldIDList, FieldAllEmpty, TableRecPos);
-                                    TableChunkNo += 1;
-                                    CreateChunk(Archive, EnableColStore, Table, TableChunkNo, TableRecPos, FieldsCount);
-                                end;
-                            end;
-
-                            // Fields
-                            for I := 1 to FieldsCount do
-                                // Classified columns are a minority : keep the call there, inline only the value path
-                                if FieldDataClassifed[I] then
-                                    WriteBinaryEmptyField(FieldRefTypeArr[I], ChunkOutStr) // in hot loop but unpoplar field - keep local procedure for readability
-                                else
-                                    case FieldRefTypeArr[I] of
-                                        FieldType::Option,
-                                        FieldType::Integer:
-                                            begin
-                                                ChunkOutStr.Write(FieldRefArr[I].Value);
-                                                if FieldAllEmpty[I] then
-                                                    if FieldRefArr[I].Value <> DefIntFieldRef.Value then
-                                                        FieldAllEmpty[I] := false;
-                                            end;
-
-                                        FieldType::Text:
-                                            begin
-                                                ChunkOutStr.Write(FieldRefArr[I].Value);
-                                                if FieldAllEmpty[I] then
-                                                    if FieldRefArr[I].Value <> DefTextFieldRef.Value then
-                                                        FieldAllEmpty[I] := false;
-                                            end;
-
-                                        FieldType::Code:
-                                            begin
-                                                ChunkOutStr.Write(FieldRefArr[I].Value);
-                                                if FieldAllEmpty[I] then
-                                                    if FieldRefArr[I].Value <> DefCodeFieldRef.Value then
-                                                        FieldAllEmpty[I] := false;
-                                            end;
-
-                                        FieldType::Date:
-                                            begin
-                                                ChunkOutStr.Write(FieldRefArr[I].Value);
-                                                if FieldAllEmpty[I] then
-                                                    if FieldRefArr[I].Value <> DefDateFieldRef.Value then
-                                                        FieldAllEmpty[I] := false;
-                                            end;
-
-                                        FieldType::DateTime:
-                                            begin
-                                                ChunkOutStr.Write(FieldRefArr[I].Value);
-                                                if FieldAllEmpty[I] then
-                                                    if FieldRefArr[I].Value <> DefDateTimeFieldRef.Value then
-                                                        FieldAllEmpty[I] := false;
-                                            end;
-
-                                        FieldType::Boolean:
-                                            begin
-                                                EvalBool := FieldRefArr[I].Value;
-                                                if EvalBool then begin
-                                                    ChunkOutStr.Write(OneByte);
-                                                    FieldAllEmpty[I] := false;
-                                                end else
-                                                    ChunkOutStr.Write(ZeroByte);
-                                            end;
-
-                                        FieldType::Decimal:
-                                            begin
-                                                ChunkOutStr.Write(FieldRefArr[I].Value);
-                                                if FieldAllEmpty[I] then
-                                                    if FieldRefArr[I].Value <> DefDecFieldRef.Value then
-                                                        FieldAllEmpty[I] := false;
-                                            end;
-
-                                        FieldType::Guid:
-                                            begin
-                                                ChunkOutStr.Write(FieldRefArr[I].Value);
-                                                if FieldAllEmpty[I] then
-                                                    if not IsNullGuid(FieldRefArr[I].Value) then
-                                                        FieldAllEmpty[I] := false;
-                                            end;
-
-                                        FieldType::Duration:
-                                            begin
-                                                ChunkOutStr.Write(FieldRefArr[I].Value);
-                                                if FieldAllEmpty[I] then
-                                                    if (FieldRefArr[I].Value <> DefDurFieldRef.Value) then
-                                                        FieldAllEmpty[I] := false;
-                                            end;
-
-                                        FieldType::Time:
-                                            begin
-                                                ChunkOutStr.Write(FieldRefArr[I].Value);
-                                                if FieldAllEmpty[I] then
-                                                    if (FieldRefArr[I].Value <> DefTimeFieldRef.Value) then
-                                                        FieldAllEmpty[I] := false;
-                                            end;
-
-                                        FieldType::DateFormula:
-                                            begin
-                                                ChunkOutStr.Write(Format(FieldRefArr[I].Value, 0, 9));
-                                                if FieldAllEmpty[I] then
-                                                    if (FieldRefArr[I].Value <> DefDateFormulaFieldRef.Value) then
-                                                        FieldAllEmpty[I] := false;
-                                            end;
-
-                                        FieldType::RecordId:
-
-                                            // Must use in try function because uninstalled table ref throw runtime error
-                                            if TryFormatRecID(FieldRefArr[I], EvalText) then begin
-                                                ChunkOutStr.Write(EvalText);
-                                                if FieldAllEmpty[I] then
-                                                    if FieldRefArr[I].Value <> DefRecIDFieldRef.Value then
-                                                        FieldAllEmpty[I] := false;
-                                            end else
-                                                ChunkOutStr.Write('');
-
-                                        FieldType::Blob:
-                                            // 0 byte written = empty blob
-                                            if BlobMgt.ExportBlobFieldBinary(FieldRefArr[I], ChunkOutStr, BlobMaxSize) <> 0 then
-                                                FieldAllEmpty[I] := false;
-
-                                        FieldType::Media:
-                                            begin
-                                                BlobMgt.ExportMediaFieldBinary(FieldRefArr[I].Value, ChunkOutStr);
-                                                if FieldAllEmpty[I] then
-                                                    if not IsNullGuid(FieldRefArr[I].Value) then
-                                                        FieldAllEmpty[I] := false;
-                                            end;
-
-                                        FieldType::MediaSet:
-                                            begin
-                                                BlobMgt.ExportMediaSetFieldBinary(FieldRefArr[I].Value, ChunkOutStr);
-                                                if FieldAllEmpty[I] then
-                                                    if not IsNullGuid(FieldRefArr[I].Value) then
-                                                        FieldAllEmpty[I] := false;
-                                            end;
-
-                                        FieldType::BigInteger:
-                                            begin
-                                                ChunkOutStr.Write(FieldRefArr[I].Value);
-                                                if FieldAllEmpty[I] then
-                                                    if (FieldRefArr[I].Value <> DefBigIntFieldRef.Value) then
-                                                        FieldAllEmpty[I] := false;
-                                            end;
-                                        else
-                                            Error('Field type unsupported for binary writting : %1', FieldRefTypeArr[I]); // Unknown data type ?
-                                    end;
-
-                            UnCheckedPos += 1;
-                        until RecRef.Next() = 0;
-            #endregion
-            end;
+                            else
+                                SampleVal[C, Rows] := FieldRefArr[SampleCol[C]].Value;
+                        end;
+                until (RecRef.Next() = 0) or (Rows >= ArrayLen(SampleVal, 2));
             RecRef.Close();
-            TableRecPos += UnCheckedPos;
-            ThreadRecProceed += UnCheckedPos;
-            #endregion
+        end;
+        if Rows < 100 then
+            exit;
 
-            // Dictionaries filled by the loop above : published before the last chunk is compressed, so a thread
-            // that reaches one of them finds it built instead of rebuilding it itself.
-            if InlineDictCount > 0 then
-                DictRec.WriteDictionaries(Archive, Table."Table ID", InlineFileNames, InlineValues);
+        for C := 1 to SampleCount do begin
+            for R := 1 to Rows do
+                if SampleVal[C, R] <> '' then
+                    SampleNE[C] += 1;
 
-            // close last chunk
-            CloseChunk(Thread, Archive, EnableColStore, Table, FieldsCount, FieldIDList, FieldAllEmpty, TableRecPos);
-
-            // Dictionaries this table really used : "FieldAllEmpty" is never reset between chunks, so at this point
-            // it still means "blank in the whole table". A column that stayed blank never looked a value up (blank is
-            // ordinal 0, written without touching the dictionary), and a dictionary no table marks here is left out
-            // of the archive : the import reads nothing for those columns, they are flagged empty in every chunk.
-            // FK dictionaries only : an option map is shipped unconditionally (a few KB for the whole archive) and
-            // is already marked used when it is created. Marking it here had every thread take a row lock on the
-            // same handful of shared "opt$" rows, in the column order of the table it had just finished, which is
-            // not the same order on two tables : four threads then deadlocked on each other's option rows.
-            for I := DictFirstIdx to OptFirstIdx - 1 do
-                if not FieldAllEmpty[I] then begin
-                    Tablefields.Get(Archive."Archive ID", Table."Table ID", FieldIDList[I]);
-                    DictRec.MarkUsed(Archive."Archive ID", Tablefields."Dictionary File Name");
+            // front for a text column whose values share at least 30 % of their characters with the previous one
+            // (ordered like the key : document numbers, codes numbered in sequence). Below that it loses to plain.
+            if ColMode[SampleCol[C]] = 13 then begin
+                Shared := 0;
+                Total := 0;
+                SamplePrev := '';
+                for R := 1 to Rows do begin
+                    SampleText := SampleVal[C, R];
+                    L := StrLen(SampleText);
+                    M := StrLen(SamplePrev);
+                    if M > L then
+                        M := L;
+                    P := 0;
+                    while P < M do begin
+                        if SampleText[P + 1] <> SamplePrev[P + 1] then
+                            break;
+                        P += 1;
+                    end;
+                    Shared += P;
+                    Total += L;
+                    SamplePrev := SampleText;
                 end;
+                if (Total > 0) and (Shared * 10 >= Total * 3) then begin
+                    ColMode[SampleCol[C]] := 12;
+                    LocDictCount -= 1;
+                end;
+            end;
+        end;
+
+        // sameAs candidates : B equal to an earlier column A (same kind) on >= 70 % of the rows, and on half of the
+        // rows where B holds a value (two mostly empty columns are equal for nothing). A is earlier in the column
+        // order, so WriteRow has its value of the row when it reaches B.
+        PairCount := 0;
+        for CB := 2 to SampleCount do
+            if SampleNE[CB] * 20 >= Rows then
+                for CA := 1 to CB - 1 do
+                    if (SampleGrp[CA] = SampleGrp[CB]) and (PairCount < ArrayLen(PairA)) then begin
+                        // Quick reject on the first 32 values of B : unrelated columns cost 32 compares, not a full pass
+                        Checked := 0;
+                        Hits := 0;
+                        R := 0;
+                        while (R < Rows) and (Checked < 32) do begin
+                            R += 1;
+                            if SampleVal[CB, R] <> '' then begin
+                                Checked += 1;
+                                if SampleVal[CA, R] = SampleVal[CB, R] then
+                                    Hits += 1;
+                            end;
+                        end;
+                        if Hits * 2 >= Checked then begin
+                            Eq := 0;
+                            EqNE := 0;
+                            for R := 1 to Rows do
+                                if SampleVal[CA, R] = SampleVal[CB, R] then begin
+                                    Eq += 1;
+                                    if SampleVal[CB, R] <> '' then
+                                        EqNE += 1;
+                                end;
+                            if (Eq * 10 >= Rows * 7) and (EqNE * 2 >= SampleNE[CB]) then begin
+                                PairCount += 1;
+                                PairA[PairCount] := CA;
+                                PairB[PairCount] := CB;
+                                PairScore[PairCount] := Eq;
+                            end;
+                        end;
+                    end;
+
+        // Best pairs first ; a source is never a target itself and a target has one source (CARC.md §8)
+        repeat
+            Best := 0;
+            for P := 1 to PairCount do
+                if PairScore[P] > 0 then
+                    if Best = 0 then
+                        Best := P
+                    else
+                        if PairScore[P] > PairScore[Best] then
+                            Best := P;
+            if Best <> 0 then begin
+                CA := PairA[Best];
+                CB := PairB[Best];
+                if (SampleRole[CB] = 0) and (SampleRole[CA] <> 2) then begin
+                    SampleRole[CB] := 2;
+                    SampleRole[CA] := 1;
+                    SameSrc[SampleCol[CB]] := SampleCol[CA];
+                    IsSameSrc[SampleCol[CA]] := true;
+                end;
+                PairScore[Best] := 0;
+            end;
+        until Best = 0;
+
+        // Audit fields left free : SystemModifiedAt / By sameAs SystemCreatedAt / By. Equal on every record never
+        // modified, often below 70 % on the first rows (old records, modified since) while far above it later in the
+        // table. A fallback only : a better pair found above wins (measured, e.g. EndedOn = SystemModifiedAt).
+        PairAuditFields(SampleCount, SampleCol, SampleNE, SampleRole, 2000000003, 2000000001);
+        PairAuditFields(SampleCount, SampleCol, SampleNE, SampleRole, 2000000004, 2000000002);
+        Clear(SampleVal); // free RAM
+    end;
+
+    /// <summary>Field <paramref name="TargetNo"/> sameAs field <paramref name="SourceNo"/> when both are sampled, free, and the target holds values.</summary>
+    local procedure PairAuditFields(SampleCount: Integer; var SampleCol: array[200] of Integer; var SampleNE: array[200] of Integer; var SampleRole: array[200] of Integer; TargetNo: Integer; SourceNo: Integer)
+    var
+        C, CA, CB : Integer;
+    begin
+        for C := 1 to SampleCount do
+            case FieldIDList[SampleCol[C]] of
+                TargetNo:
+                    CB := C;
+                SourceNo:
+                    CA := C;
+            end;
+        // CA < CB : created before modified in field order, the source is written first
+        if (CA = 0) or (CB = 0) or (CA > CB) then
+            exit;
+        if (SampleNE[CB] = 0) or (SampleRole[CB] <> 0) or (SampleRole[CA] = 2) then
+            exit;
+        SampleRole[CB] := 2;
+        SampleRole[CA] := 1;
+        SameSrc[SampleCol[CB]] := SampleCol[CA];
+        IsSameSrc[SampleCol[CA]] := true;
+    end;
+
+    local procedure SystemIdFieldNo(): Integer
+    begin
+        exit(2000000000);
+    end;
+
+    /// <summary>Opens the table in one company, loads only the exported columns and binds the field references.</summary>
+    /// <param name="LoadBlobs">Also loads the BLOB contents (export pass) ; the sample pass never reads them.</param>
+    local procedure OpenEntity(var Table: Record "TOO Pipou Archive Tables"; CompanyName: Text; LoadBlobs: Boolean)
+    var
+        FieldNo: Integer;
+        First: Boolean;
+    begin
+        RecRef.Open(Table."Table ID", false, CompanyName);
+        RecRef.ReadIsolation := RecRef.ReadIsolation::ReadUncommitted;
+        First := true;
+        foreach FieldNo in LoadFieldIds do
+            if First then begin
+                RecRef.SetLoadFields(FieldNo);
+                First := false;
+            end else
+                RecRef.AddLoadFields(FieldNo);
+        if LoadBlobs then
+            SetBlobAutoCalcFields(Table);
+        // Media payloads of the exported companies only : the tenant media tables are shared by every company
+        if Table."Table ID" in [Database::"Tenant Media", Database::"Tenant Media Set"] then
+            SetMediaCompanyFilter();
+        for I := 1 to FieldsCount do begin
+            FieldRefArr[I] := RecRef.Field(FieldIDList[I]);
+            FieldRefTypeArr[I] := FieldRefArr[I].Type; // constant per column : read once, not once per record
+        end;
+    end;
+
+    /// <summary>
+    /// BLOB contents fetched by the FindSet itself. SetLoadFields alone leaves a BLOB empty (its value needs a
+    /// CalcFields), so every blob was exported empty and its column dropped. Never a CalcField per row : one SQL round
+    /// trip per blob cell. SetAutoCalcFields has no list overload and each call replaces the previous set : one call
+    /// with up to 16 BLOB columns (5 at most in ECA), more is an explicit error rather than silently empty blobs.
+    /// </summary>
+    local procedure SetBlobAutoCalcFields(var Table: Record "TOO Pipou Archive Tables")
+    var
+        BlobNo: array[16] of Integer;
+        BlobCount: Integer;
+        TooManyBlobsErr: Label 'Table %1 has %2 BLOB fields, the export loads at most %3 of them per table.', Comment = 'La table %1 a %2 champs BLOB, l''export en charge au plus %3 par table.';
+    begin
+        for I := 1 to FieldsCount do
+            if ColMode[I] = 18 then begin
+                BlobCount += 1;
+                if BlobCount <= ArrayLen(BlobNo) then
+                    BlobNo[BlobCount] := FieldIDList[I];
+            end;
+        case BlobCount of
+            0:
+                exit;
+            1:
+                RecRef.SetAutoCalcFields(BlobNo[1]);
+            2:
+                RecRef.SetAutoCalcFields(BlobNo[1], BlobNo[2]);
+            3:
+                RecRef.SetAutoCalcFields(BlobNo[1], BlobNo[2], BlobNo[3]);
+            4:
+                RecRef.SetAutoCalcFields(BlobNo[1], BlobNo[2], BlobNo[3], BlobNo[4]);
+            5:
+                RecRef.SetAutoCalcFields(BlobNo[1], BlobNo[2], BlobNo[3], BlobNo[4], BlobNo[5]);
+            6:
+                RecRef.SetAutoCalcFields(BlobNo[1], BlobNo[2], BlobNo[3], BlobNo[4], BlobNo[5], BlobNo[6]);
+            7:
+                RecRef.SetAutoCalcFields(BlobNo[1], BlobNo[2], BlobNo[3], BlobNo[4], BlobNo[5], BlobNo[6], BlobNo[7]);
+            8:
+                RecRef.SetAutoCalcFields(BlobNo[1], BlobNo[2], BlobNo[3], BlobNo[4], BlobNo[5], BlobNo[6], BlobNo[7], BlobNo[8]);
+            9:
+                RecRef.SetAutoCalcFields(BlobNo[1], BlobNo[2], BlobNo[3], BlobNo[4], BlobNo[5], BlobNo[6], BlobNo[7], BlobNo[8],
+                    BlobNo[9]);
+            10:
+                RecRef.SetAutoCalcFields(BlobNo[1], BlobNo[2], BlobNo[3], BlobNo[4], BlobNo[5], BlobNo[6], BlobNo[7], BlobNo[8],
+                    BlobNo[9], BlobNo[10]);
+            11:
+                RecRef.SetAutoCalcFields(BlobNo[1], BlobNo[2], BlobNo[3], BlobNo[4], BlobNo[5], BlobNo[6], BlobNo[7], BlobNo[8],
+                    BlobNo[9], BlobNo[10], BlobNo[11]);
+            12:
+                RecRef.SetAutoCalcFields(BlobNo[1], BlobNo[2], BlobNo[3], BlobNo[4], BlobNo[5], BlobNo[6], BlobNo[7], BlobNo[8],
+                    BlobNo[9], BlobNo[10], BlobNo[11], BlobNo[12]);
+            13:
+                RecRef.SetAutoCalcFields(BlobNo[1], BlobNo[2], BlobNo[3], BlobNo[4], BlobNo[5], BlobNo[6], BlobNo[7], BlobNo[8],
+                    BlobNo[9], BlobNo[10], BlobNo[11], BlobNo[12], BlobNo[13]);
+            14:
+                RecRef.SetAutoCalcFields(BlobNo[1], BlobNo[2], BlobNo[3], BlobNo[4], BlobNo[5], BlobNo[6], BlobNo[7], BlobNo[8],
+                    BlobNo[9], BlobNo[10], BlobNo[11], BlobNo[12], BlobNo[13], BlobNo[14]);
+            15:
+                RecRef.SetAutoCalcFields(BlobNo[1], BlobNo[2], BlobNo[3], BlobNo[4], BlobNo[5], BlobNo[6], BlobNo[7], BlobNo[8],
+                    BlobNo[9], BlobNo[10], BlobNo[11], BlobNo[12], BlobNo[13], BlobNo[14], BlobNo[15]);
+            16:
+                RecRef.SetAutoCalcFields(BlobNo[1], BlobNo[2], BlobNo[3], BlobNo[4], BlobNo[5], BlobNo[6], BlobNo[7], BlobNo[8],
+                    BlobNo[9], BlobNo[10], BlobNo[11], BlobNo[12], BlobNo[13], BlobNo[14], BlobNo[15], BlobNo[16]);
+            else
+                Error(TooManyBlobsErr, Table."Table ID", BlobCount, ArrayLen(BlobNo));
+        end;
+    end;
+
+    local procedure SetMediaCompanyFilter()
+    var
+        CompanyFilter: Text;
+        Name: Text;
+    begin
+        for I := 1 to RecRef.FieldCount() do
+            if RecRef.FieldIndex(I).Name = 'Company Name' then begin
+                CompanyFilter := '''''';
+                foreach Name in EntityNames do
+                    CompanyFilter += '|''' + Name.Replace('''', '''''') + '''';
+                RecRef.FieldIndex(I).SetFilter(CompanyFilter);
+                exit;
+            end;
+    end;
+
+    local procedure ExportEntityRows(var Thread: Record "TOO Pipou Thread"; var Archive: Record "TOO Pipou Archive"; var Table: Record "TOO Pipou Archive Tables")
+    begin
+        if not RecRef.FindSet(false) then
+            exit;
+        repeat
+            // Chunk/Progress handling (every 1000 Rec + every 1s)
+            if UnCheckedPos >= 1000 then begin
+                TableRecPos += UnCheckedPos;
+                ThreadRecProceed += UnCheckedPos;
+                UnCheckedPos := 0;
+                if CurrentDateTime - LastThreadUpdateDT > 1000 then begin
+                    UpdateThreadProgress(Thread, Table."Table Name", Round(TableRecPos / Table."No. of Records" * 100, 1, '<'), ThreadRecProceed);
+                    LastThreadUpdateDT := CurrentDateTime;
+                end;
+                // Table dictionaries that do not pay off are dropped early, before they cost a whole chunk of lookups
+                if LocDictCount > 0 then
+                    CheckLocalDicts(ChunkRows);
+                // Only a chunk this company has to itself may be split : a mixed chunk holds whole companies
+                if ChunkEntityCount = 1 then
+                    if (ChunkRows >= PipouMgt.ChunkMaxRows()) or (CurrentChunkBytes() > Archive."Chunk Max Size") then begin
+                        RunFlush();
+                        CloseChunk(Thread, Archive, Table);
+                        StartChunk();
+                        RunBegin(CurEntityID);
+                        ChunkOwn := true;
+                    end;
+            end;
+
+            WriteRow();
+
+            // Inline dictionary capture : the parent read in primary key order gives the ordinals a dedicated read would
+            if InlineDictCount > 0 then
+                for K := 1 to InlineDictCount do begin
+                    EvalDictText := FieldRefArr[InlineCapIdx[K]].Value;
+                    if InlineDedup then begin
+                        if (EvalDictText <> '') and not InlineValues.Get(K).Contains(EvalDictText) then
+                            InlineValues.Get(K).Add(EvalDictText);
+                    end else
+                        InlineValues.Get(K).Add(EvalDictText);
+                end;
+            UnCheckedPos += 1;
+            ChunkRows += 1;
+            RunRows += 1;
+        until RecRef.Next() = 0;
+    end;
+
+    /// <summary>One record, every column. Integer kinds land in EvalBig and share the svarint tail, the others "continue".</summary>
+    local procedure WriteRow()
+    begin
+        for I := 1 to FieldsCount do begin
+            // sameAs (CARC.md §8.1) : the source's value of this row costs one flag byte and no encoding at all. The
+            // source is an earlier column, its value of the row is in Row*. An own value is read again by its branch
+            // below : those are the minority of the rows (>= 70 % equal on the sample).
+            if SameSrc[I] <> 0 then begin
+                case ColMode[I] of
+                    6:
+                        begin
+                            EvalDec := FieldRefArr[I].Value;
+                            SameHit := EvalDec = RowDec[SameSrc[I]];
+                            if SameHit and ColEmpty[I] then
+                                ColEmpty[I] := EvalDec = 0;
+                        end;
+                    9:
+                        begin
+                            EvalDT := FieldRefArr[I].Value;
+                            SameHit := EvalDT = RowDT[SameSrc[I]];
+                            if SameHit and ColEmpty[I] then
+                                ColEmpty[I] := EvalDT = 0DT;
+                        end;
+                    10:
+                        begin
+                            EvalGuid := FieldRefArr[I].Value;
+                            SameHit := EvalGuid = RowGuid[SameSrc[I]];
+                            if SameHit and ColEmpty[I] then
+                                ColEmpty[I] := IsNullGuid(EvalGuid);
+                        end;
+                    else begin
+                        EvalText := FieldRefArr[I].Value;
+                        SameHit := EvalText = RowText[SameSrc[I]];
+                        if SameHit and ColEmpty[I] then
+                            ColEmpty[I] := EvalText = '';
+                    end;
+                end;
+                if SameHit then begin
+                    FlagOutStrArr[I].Write(ZeroByte);
+                    continue;
+                end;
+                FlagOutStrArr[I].Write(OneByte);
+            end;
+            case ColMode[I] of
+                1:
+                    begin
+                        EvalBool := FieldRefArr[I].Value;
+                        if EvalBool then begin
+                            ColumnOutStrArr[I].Write(OneByte);
+                            ColEmpty[I] := false;
+                        end else
+                            ColumnOutStrArr[I].Write(ZeroByte);
+                        continue;
+                    end;
+                2, 3:
+                    begin
+                        EvalInt := FieldRefArr[I].Value;
+                        EvalBig := EvalInt;
+                    end;
+                4, 5:
+                    if FieldRefTypeArr[I] = FieldType::Duration then begin
+                        EvalDur := FieldRefArr[I].Value;
+                        EvalBig := EvalDur;
+                    end else
+                        EvalBig := FieldRefArr[I].Value;
+                6:
+                    begin
+                        // dec : scale byte + svarint mantissa. Scale search : integral and 2 decimals first (quantities,
+                        // amounts), then one decimal at a time. Arithmetic, no Format.
+                        EvalDec := FieldRefArr[I].Value;
+                        if IsSameSrc[I] then
+                            RowDec[I] := EvalDec;
+                        if EvalDec = 0 then begin
+                            ColumnOutStrArr[I].Write(ZeroByte);
+                            ColumnOutStrArr[I].Write(ZeroByte);
+                            continue;
+                        end;
+                        ColEmpty[I] := false;
+                        EvalScale := 0;
+                        EvalDecX := EvalDec;
+                        if Round(EvalDecX, 1) <> EvalDecX then
+                            if (EvalDec < 40000000000000000.0) and (EvalDec > -40000000000000000.0) then begin
+                                EvalScale := 2;
+                                EvalDecX := EvalDec * 100;
+                                while (EvalScale < 18) and (EvalDecX < 4000000000000000000.0) and (EvalDecX > -4000000000000000000.0) and (Round(EvalDecX, 1) <> EvalDecX) do begin
+                                    EvalDecX := EvalDecX * 10;
+                                    EvalScale += 1;
+                                end;
+                            end;
+                        // Beyond a BigInteger mantissa or 18 decimals : the general writer (decimal arithmetic)
+                        if (EvalDecX > 4000000000000000000.0) or (EvalDecX < -4000000000000000000.0) or (Round(EvalDecX, 1) <> EvalDecX) then begin
+                            Codec.WriteDecimal(ColumnOutStrArr[I], EvalDec);
+                            continue;
+                        end;
+                        EvalByte := EvalScale;
+                        ColumnOutStrArr[I].Write(EvalByte);
+                        EvalBig := EvalDecX;
+                    end;
+                7:
+                    begin
+                        // date p = days since 1753-01-01 << 1 | closing
+                        EvalDate := FieldRefArr[I].Value;
+                        if EvalDate = 0D then
+                            EvalBig := 0
+                        else
+                            if EvalDate <> NormalDate(EvalDate) then
+                                EvalBig := (NormalDate(EvalDate) - 17530101D) * 2 + 1
+                            else
+                                EvalBig := (EvalDate - 17530101D) * 2;
+                    end;
+                20:
+                    begin
+                        // date plain (non key) : i32 p, one write, no difference nor varint loop
+                        EvalDate := FieldRefArr[I].Value;
+                        if EvalDate = 0D then
+                            EvalInt := 0
+                        else
+                            if EvalDate <> NormalDate(EvalDate) then
+                                EvalInt := (NormalDate(EvalDate) - 17530101D) * 2 + 1
+                            else
+                                EvalInt := (EvalDate - 17530101D) * 2;
+                        ColumnOutStrArr[I].Write(EvalInt);
+                        if ColEmpty[I] then
+                            if EvalInt <> 0 then
+                                ColEmpty[I] := false;
+                        continue;
+                    end;
+                8:
+                    begin
+                        // time p = ms since midnight + 1, 0 = 0T
+                        EvalTime := FieldRefArr[I].Value;
+                        if EvalTime = 0T then
+                            EvalBig := 0
+                        else
+                            EvalBig := EvalTime - 000000T + 1;
+                    end;
+                9:
+                    begin
+                        // datetime v = ms since 1753-01-01T00:00:00Z, UTC on both sides
+                        EvalDT := FieldRefArr[I].Value;
+                        if IsSameSrc[I] then
+                            RowDT[I] := EvalDT;
+                        if EvalDT = 0DT then
+                            EvalBig := 0
+                        else begin
+                            EvalDur := EvalDT - CarcBaseDT;
+                            EvalBig := EvalDur;
+                            EvalBig += 86400000;
+                        end;
+                    end;
+                10:
+                    begin
+                        EvalGuid := FieldRefArr[I].Value;
+                        if IsSameSrc[I] then
+                            RowGuid[I] := EvalGuid;
+                        ColumnOutStrArr[I].Write(EvalGuid);
+                        if ColEmpty[I] then
+                            if not IsNullGuid(EvalGuid) then
+                                ColEmpty[I] := false;
+                        continue;
+                    end;
+                11:
+                    begin
+                        EvalText := FieldRefArr[I].Value;
+                        if IsSameSrc[I] then
+                            RowText[I] := EvalText;
+                        ColumnOutStrArr[I].Write(EvalText);
+                        if ColEmpty[I] then
+                            if EvalText <> '' then
+                                ColEmpty[I] := false;
+                        continue;
+                    end;
+                12:
+                    begin
+                        // front (CARC.md §4) : UTF-8 bytes shared with the previous value, whole characters, at most 127
+                        // so the count is one byte (same bytes as "TOO CARC Codec".WriteFront). Inlined : the call with
+                        // its OutStream / Text parameters and its two Utf8Length passes cost more than this loop.
+                        EvalText := FieldRefArr[I].Value;
+                        if IsSameSrc[I] then
+                            RowText[I] := EvalText;
+                        EvalPrev := PrevText[I];
+                        EvalLen := StrLen(EvalText);
+                        EvalMax := StrLen(EvalPrev);
+                        if EvalMax > EvalLen then
+                            EvalMax := EvalLen;
+                        EvalK := 0;
+                        EvalKBytes := 0;
+                        while EvalK < EvalMax do begin
+                            EvalChar := EvalText[EvalK + 1];
+                            if EvalChar <> EvalPrev[EvalK + 1] then
+                                break;
+                            // UTF-8 length : 1 below U+0080, 2 below U+0800 and per surrogate half (4 per pair), else 3
+                            if EvalChar < 128 then
+                                EvalCharBytes := 1
+                            else
+                                if (EvalChar < 2048) or ((EvalChar >= 55296) and (EvalChar <= 57343)) then
+                                    EvalCharBytes := 2
+                                else
+                                    EvalCharBytes := 3;
+                            if EvalKBytes + EvalCharBytes > 127 then
+                                break;
+                            EvalKBytes += EvalCharBytes;
+                            EvalK += 1;
+                        end;
+                        // Never split a surrogate pair : the shared part ends on a whole character
+                        if EvalK > 0 then
+                            if (EvalText[EvalK] >= 55296) and (EvalText[EvalK] <= 56319) then begin
+                                EvalK -= 1;
+                                EvalKBytes -= 2;
+                            end;
+                        EvalByte := EvalKBytes;
+                        ColumnOutStrArr[I].Write(EvalByte);
+                        case EvalK of
+                            0:
+                                ColumnOutStrArr[I].Write(EvalText);
+                            EvalLen:
+                                ColumnOutStrArr[I].Write('');
+                            else
+                                ColumnOutStrArr[I].Write(EvalText.Substring(EvalK + 1));
+                        end;
+                        PrevText[I] := EvalText;
+                        if ColEmpty[I] then
+                            if EvalText <> '' then
+                                ColEmpty[I] := false;
+                        continue;
+                    end;
+                13:
+                    begin
+                        // tabledict : code 0 = '', k = entry k of this chunk, entries in first-seen order
+                        EvalText := FieldRefArr[I].Value;
+                        if IsSameSrc[I] then
+                            RowText[I] := EvalText;
+                        if EvalText = '' then
+                            EvalInt := 0
+                        else begin
+                            ColEmpty[I] := false;
+                            if not LocDictList.Get(LocSlot[I]).Get(EvalText, EvalInt) then begin
+                                LocCount[I] += 1;
+                                EvalInt := LocCount[I];
+                                LocDictList.Get(LocSlot[I]).Add(EvalText, EvalInt);
+                                LocValList.Get(LocSlot[I]).Add(EvalText);
+                            end;
+                        end;
+                        while EvalInt >= 128 do begin
+                            EvalByte := EvalInt mod 128 + 128;
+                            ColumnOutStrArr[I].Write(EvalByte);
+                            EvalInt := EvalInt div 128;
+                        end;
+                        EvalByte := EvalInt;
+                        ColumnOutStrArr[I].Write(EvalByte);
+                        continue;
+                    end;
+                14:
+                    begin
+                        // global (FK) : 1 byte code, blank is 0 without any lookup (most FK columns are mostly blank),
+                        // a value missing from the dictionary or past code 254 escapes (dangling FK, union overflow)
+                        EvalDictText := FieldRefArr[I].Value;
+                        if IsSameSrc[I] then
+                            RowText[I] := EvalDictText;
+                        if EvalDictText = '' then
+                            ColumnOutStrArr[I].Write(ZeroByte)
+                        else begin
+                            ColEmpty[I] := false;
+                            if not ExpDictList.Get(FieldDictIdx[I]).Get(EvalDictText, EvalDictOrd) then
+                                EvalDictOrd := 255;
+                            if EvalDictOrd > 254 then begin
+                                ColumnOutStrArr[I].Write(EscapeByte);
+                                EscOutStrArr[I].Write(EvalDictText);
+                            end else begin
+                                EvalDictByte := EvalDictOrd;
+                                ColumnOutStrArr[I].Write(EvalDictByte);
+                            end;
+                        end;
+                        continue;
+                    end;
+                16:
+                    begin
+                        EvalText := Format(FieldRefArr[I].Value, 0, 9);
+                        ColumnOutStrArr[I].Write(EvalText);
+                        if ColEmpty[I] then
+                            if EvalText <> '' then
+                                ColEmpty[I] := false;
+                        continue;
+                    end;
+                17:
+                    begin
+                        // ref : BC's own binary RecordID (a reference to a table not installed is written empty)
+                        if Codec.WriteRef(ColumnOutStrArr[I], FieldRefArr[I]) then
+                            ColEmpty[I] := false;
+                        continue;
+                    end;
+                18:
+                    begin
+                        // blob (CARC.md §5) : uvarint length + content, empty above BlobMaxSize. Inlined : FieldRef and
+                        // OutStream parameters cost far more than the call. Loaded by the FindSet (SetBlobAutoCalcFields) :
+                        // never a CalcField here, it is one SQL round trip per cell.
+                        TempExpBlob.Blob := FieldRefArr[I].Value;
+                        EvalBig := TempExpBlob.Blob.Length;
+                        if (EvalBig = 0) or (EvalBig > BlobMaxSize) then begin
+                            ColumnOutStrArr[I].Write(ZeroByte);
+                            continue;
+                        end;
+                        ColEmpty[I] := false;
+                        TempExpBlob.Blob.CreateInStream(BlobInStr);
+                        while EvalBig >= 128 do begin
+                            EvalByte := EvalBig mod 128 + 128;
+                            ColumnOutStrArr[I].Write(EvalByte);
+                            EvalBig := EvalBig div 128;
+                        end;
+                        EvalByte := EvalBig;
+                        ColumnOutStrArr[I].Write(EvalByte);
+                        CopyStream(ColumnOutStrArr[I], BlobInStr);
+                        continue;
+                    end;
+                19:
+                    begin
+                        // TableFilter : Format writes the field captions of the session language ("G/L Entry: Global
+                        // Dimension 1 Code=13*"), pinned to en-US so any importer Evaluates it back (TOO CARC Codec)
+                        EvalLang := GlobalLanguage();
+                        GlobalLanguage(Codec.TableFilterLanguage());
+                        EvalText := Format(FieldRefArr[I].Value, 0, 9);
+                        GlobalLanguage(EvalLang);
+                        ColumnOutStrArr[I].Write(EvalText);
+                        if ColEmpty[I] then
+                            if EvalText <> '' then
+                                ColEmpty[I] := false;
+                        continue;
+                    end;
+                21, 23:
+                    begin
+                        // i32 / time plain (codecs off) : 4 bytes little endian, time p = ms since midnight + 1
+                        if ColMode[I] = 21 then
+                            EvalInt := FieldRefArr[I].Value
+                        else begin
+                            EvalTime := FieldRefArr[I].Value;
+                            if EvalTime = 0T then
+                                EvalInt := 0
+                            else begin
+                                EvalBig := EvalTime - 000000T + 1;
+                                EvalInt := EvalBig;
+                            end;
+                        end;
+                        ColumnOutStrArr[I].Write(EvalInt);
+                        if ColEmpty[I] then
+                            if EvalInt <> 0 then
+                                ColEmpty[I] := false;
+                        continue;
+                    end;
+                22, 24:
+                    begin
+                        // i64 / datetime plain (codecs off) : 8 bytes little endian, same values as modes 4 and 9
+                        if ColMode[I] = 24 then begin
+                            EvalDT := FieldRefArr[I].Value;
+                            if EvalDT = 0DT then
+                                EvalBig := 0
+                            else begin
+                                EvalDur := EvalDT - CarcBaseDT;
+                                EvalBig := EvalDur;
+                                EvalBig += 86400000;
+                            end;
+                        end else
+                            if FieldRefTypeArr[I] = FieldType::Duration then begin
+                                EvalDur := FieldRefArr[I].Value;
+                                EvalBig := EvalDur;
+                            end else
+                                EvalBig := FieldRefArr[I].Value;
+                        ColumnOutStrArr[I].Write(EvalBig);
+                        if ColEmpty[I] then
+                            if EvalBig <> 0 then
+                                ColEmpty[I] := false;
+                        continue;
+                    end;
+            end;
+
+            // Integer kinds : 0 is the empty value of every one of them (checked before the delta)
+            if ColEmpty[I] then
+                if EvalBig <> 0 then
+                    ColEmpty[I] := false;
+            if ColMode[I] in [3, 5, 7, 9] then begin
+                EvalBigPrev := EvalBig;
+                EvalBig -= PrevBig[I];
+                PrevBig[I] := EvalBigPrev;
+            end;
+            // svarint : sign-split zigzag LEB128, same bytes as zigzag, but -(v + 1) never overflows a BigInteger
+            if EvalBig < 0 then begin
+                EvalBig := -(EvalBig + 1);
+                EvalByte := (EvalBig mod 64) * 2 + 1;
+            end else
+                EvalByte := (EvalBig mod 64) * 2;
+            EvalBig := EvalBig div 64;
+            while EvalBig > 0 do begin
+                EvalByte += 128; // continuation bit
+                ColumnOutStrArr[I].Write(EvalByte);
+                EvalByte := EvalBig mod 128;
+                EvalBig := EvalBig div 128;
+            end;
+            ColumnOutStrArr[I].Write(EvalByte);
         end;
     end;
     #endregion
 
-    local procedure UpdateThreadProgress(var Thread: Record "TOO Pipou Thread"; CurrTableName: Text[30]; CurrTableProgg: Integer; ProceedRecs: Integer)
+    local procedure UpdateThreadProgress(var Thread: Record "TOO Pipou Thread"; CurrTableName: Text; CurrTableProgg: Integer; ProceedRecs: Integer)
     begin
         Thread.Status := Thread.Status::"Exporting Data";
-        Thread."Current Table" := CurrTableName;
+        Thread."Current Table" := CopyStr(CurrTableName, 1, MaxStrLen(Thread."Current Table"));
         Thread."Current Table Progress %" := CurrTableProgg;
         Thread."Total Rec. Proceed" := ProceedRecs;
         Thread.Modify();
         Commit();
     end;
 
-    #region Create Chunks
-    local procedure CreateChunk(var Archive: Record "TOO Pipou Archive"; EnableTransposition: Boolean; var Table: Record "TOO Pipou Archive Tables"; ChunkNo: Integer; StartIndex: Integer; FieldsCount: Integer)
+    /// <summary>Companies of the archive (CARC entities), entity order, read once per thread.</summary>
+    local procedure LoadEntities(var Archive: Record "TOO Pipou Archive")
     var
-        I: Integer;
+        Entity: Record "TOO Pipou Archive Entity";
     begin
-        Clear(ArchiveFile);
-        ArchiveFile."Archive Name" := Archive."Archive Name";
-        ArchiveFile."Archive ID" := Archive."Archive ID";
-        ArchiveFile."Table ID" := Table."Table ID";
-        ArchiveFile."Table Name" := Table."Table Name".Replace(' ', '_').Replace('.', '_').Replace('/', '_').Replace('\', '_').Replace('-', '_');
-        ArchiveFile."File Name" := ArchiveFile."Table Name" + '_' + Format(ChunkNo);
-        ArchiveFile."Start Index" := StartIndex;
-        ArchiveFile."Chunk No." := ChunkNo;
-        if not EnableTransposition then
-            TempBlobChunk.CreateOutStream(ChunkOutStr)
-        else
-            // Reinitialize columns blob
-            if (ChunkNo > 1) then
-                for I := 1 to FieldsCount do
-                    ColumnOutStrArr[I] := ColumnBlobArr[I].CreateOutStream();
-    end;
-    #endregion
-
-    #region Close Chunks
-    local procedure CheckChunkMaxSizeForClosure(var ChunkMaxSize: Integer; FieldsCount: Integer; EnableColStore: Boolean): Boolean
-    var
-        CurrFileSize, I : Integer;
-    begin
-        if EnableColStore then
-            for I := 1 to FieldsCount do
-                CurrFileSize += ColumnBlobArr[I].Length()
-        else
-            CurrFileSize := TempBlobChunk.Length();
-
-        exit(CurrFileSize > ChunkMaxSize);
+        Clear(EntityIds);
+        Clear(EntityNames);
+        Entity.SetRange("Archive ID", Archive."Archive ID");
+        if Entity.FindSet() then
+            repeat
+                EntityIds.Add(Entity."Entity ID");
+                EntityNames.Add(Entity."Company Name");
+            until Entity.Next() = 0;
+        if EntityIds.Count() = 0 then begin
+            // Archive created without an entity list : the exported company alone, entity 1
+            EntityIds.Add(1);
+            EntityNames.Add(Archive."Exported From Company");
+        end;
     end;
 
-    local procedure CloseChunk(var Thread: Record "TOO Pipou Thread"; var Archive: Record "TOO Pipou Archive"; EnableTranspose: Boolean; var Table: Record "TOO Pipou Archive Tables"; FieldsCount: Integer; var FieldIDList: array[500] of Integer; FieldAllEmpty: array[500] of Boolean; EndIndex: Integer)
+    #region Chunks
+    /// <summary>Fresh column buffers : every codec restarts at each chunk (CARC.md §3.4, tabledict with its reset bit).</summary>
+    local procedure StartChunk()
+    begin
+        for I := 1 to FieldsCount do begin
+            Clear(ColumnBlobArr[I]);
+            ColumnOutStrArr[I] := ColumnBlobArr[I].CreateOutStream(TextEncoding::UTF8);
+            if ColMode[I] = 14 then begin
+                Clear(EscBlobArr[I]);
+                EscOutStrArr[I] := EscBlobArr[I].CreateOutStream(TextEncoding::UTF8);
+            end;
+            if SameSrc[I] <> 0 then begin
+                Clear(FlagBlobArr[I]);
+                FlagOutStrArr[I] := FlagBlobArr[I].CreateOutStream(TextEncoding::UTF8);
+            end;
+            if ColMode[I] = 13 then begin
+                LocDictList.Set(LocSlot[I], NewLocDict());
+                LocValList.Set(LocSlot[I], NewInlineValues());
+                LocCount[I] := 0;
+            end;
+            ColEmpty[I] := true;
+            PrevBig[I] := 0;
+            PrevText[I] := '';
+        end;
+        ChunkRows := 0;
+        ChunkStartIndex := TableRecPos + UnCheckedPos;
+        ChunkRuns := '';
+        ChunkEntityCount := 0;
+        ChunkOwn := false;
+        RunRows := 0;
+    end;
+
+    local procedure RunBegin(EntityID: Integer)
+    begin
+        RunEntity := EntityID;
+        RunRows := 0;
+        ChunkEntityCount += 1;
+    end;
+
+    local procedure RunFlush()
+    begin
+        if RunRows > 0 then
+            ChunkRuns += Format(RunEntity, 0, 9) + ':' + Format(RunRows, 0, 9) + ';';
+        RunRows := 0;
+    end;
+
+    local procedure CurrentChunkBytes() Bytes: BigInteger
+    begin
+        for I := 1 to FieldsCount do begin
+            Bytes += ColumnBlobArr[I].Length();
+            if ColMode[I] = 14 then
+                Bytes += EscBlobArr[I].Length();
+            if SameSrc[I] <> 0 then
+                Bytes += FlagBlobArr[I].Length();
+        end;
+    end;
+
+    /// <summary>Every 1000 rows : more than one distinct value out of two so far, or past 65535, is not worth a dictionary.</summary>
+    local procedure CheckLocalDicts(Rows: Integer)
+    begin
+        for I := 1 to FieldsCount do
+            if ColMode[I] = 13 then
+                if (LocCount[I] * 2 > Rows) or (LocCount[I] > 65535) then
+                    AbandonLocalDict(I);
+    end;
+
+    /// <summary>Rewrites the codes written so far as plain text : the column stays plain for the rest of the table.</summary>
+    local procedure AbandonLocalDict(C: Integer)
     var
-        Tablefields: Record "TOO Pipou Archive Fields";
+        PlainBlob: Codeunit "Temp Blob";
+        InS: InStream;
+        OutS: OutStream;
+        B: Byte;
+        Code, Mul : Integer;
+        Vals: List of [Text];
+    begin
+        Vals := LocValList.Get(LocSlot[C]);
+        ColumnBlobArr[C].CreateInStream(InS);
+        PlainBlob.CreateOutStream(OutS, TextEncoding::UTF8);
+        while not InS.EOS do begin
+            InS.Read(B);
+            Code := B mod 128;
+            Mul := 128;
+            while B >= 128 do begin
+                InS.Read(B);
+                Code += (B mod 128) * Mul;
+                Mul *= 128;
+            end;
+            if Code = 0 then
+                OutS.Write('')
+            else
+                OutS.Write(Vals.Get(Code));
+        end;
+        Clear(ColumnBlobArr[C]);
+        ColumnOutStrArr[C] := ColumnBlobArr[C].CreateOutStream(TextEncoding::UTF8);
+        PlainBlob.CreateInStream(InS);
+        CopyStream(ColumnOutStrArr[C], InS);
+        ColMode[C] := 11;
+        LocDictCount -= 1;
+        LocDictList.Set(LocSlot[C], NewLocDict()); // free RAM
+        LocValList.Set(LocSlot[C], NewInlineValues());
+    end;
+
+    local procedure NewLocDict(): Dictionary of [Text, Integer]
+    begin
+    end;
+
+    local procedure CloseChunk(var Thread: Record "TOO Pipou Thread"; var Archive: Record "TOO Pipou Archive"; var Table: Record "TOO Pipou Archive Tables")
+    var
         Hash: Codeunit "Cryptography Management";
-        ColstoreBlob: Codeunit "Temp Blob";
         AdvCompress: Codeunit "TOO Advanced Compression Mgt.";
-        ColStoreMgt: Codeunit "TOO Pipou colstore Mgt.";
+        ColStoreMgt: Codeunit "TOO CARC colstore Mgt.";
+        HeaderBlob: Codeunit "Temp Blob";
         InStr: InStream;
-        I: Integer;
+        Rank: Integer;
+        Value: Text;
         HashAlgorithmType: Option MD5,SHA1,SHA256,SHA384,SHA512;
         OutStr: OutStream;
     begin
+        RunFlush();
         // Update thread status
         if Table."No. of Records" > 100 then begin
-            Thread."Current Table Progress %" := Round(TableRecPos / Table."No. of Records" * 100, 1, '<');
-            Thread."Total Rec. Proceed" := ThreadRecProceed;
+            Thread."Current Table Progress %" := Round((TableRecPos + UnCheckedPos) / Table."No. of Records" * 100, 1, '<');
+            Thread."Total Rec. Proceed" := ThreadRecProceed + UnCheckedPos;
             Thread.Status := Thread.Status::"Compressing - Storing";
             Thread.Modify();
             Commit();
         end;
 
-        //////// COLUMN ORIENTED STORAGE ////////
-        if EnableTranspose then begin
+        // A sameAs source is written whenever its target is, even when all empty : the target's flags point at it
+        for I := 1 to FieldsCount do
+            if SameSrc[I] <> 0 then
+                if not ColEmpty[I] then
+                    ColEmpty[SameSrc[I]] := false;
 
-            ArchiveFile."Column Storage" := true;
-            ColStoreMgt.CreateColStore();
+        // Table dictionaries with too few repeats over the whole chunk : back to plain text before they are written
+        for I := 1 to FieldsCount do
+            if (ColMode[I] = 13) and not ColEmpty[I] then
+                if LocCount[I] * 4 > ChunkRows then
+                    AbandonLocalDict(I);
 
-            // Write each column
-            for I := 1 to FieldsCount do begin
-                if not FieldAllEmpty[I] then begin
-                    Tablefields.Get(Archive."Archive ID", Table."Table ID", FieldIDList[I]);
-                    ColStoreMgt.AddColumn(Archive, ArchiveFile, Tablefields, ColumnBlobArr[I]);
+        TableClosedBytes += CurrentChunkBytes();
+        TableChunkNo += 1;
+        ColStoreMgt.CreateColStore();
+        // Columns of the same kind next to each other : the compressor then sees similar bytes close together. The
+        // import reads columns by field (columns.json), so the order on disk is free.
+        for Rank := 1 to MaxColumnKindRank() do
+            for I := 1 to FieldsCount do
+                if ColumnKindRank(FieldRefTypeArr[I]) = Rank then begin
+                    if not ColEmpty[I] then
+                        case ColMode[I] of
+                            13:
+                                begin
+                                    // tabledict header : reset bit (h = 1, base 0), the chunk's entries, then the codes
+                                    Clear(HeaderBlob);
+                                    HeaderBlob.CreateOutStream(OutStr, TextEncoding::UTF8);
+                                    Codec.WriteUVarint(OutStr, 1);
+                                    Codec.WriteUVarint(OutStr, LocValList.Get(LocSlot[I]).Count());
+                                    foreach Value in LocValList.Get(LocSlot[I]) do
+                                        OutStr.Write(Value);
+                                    ColumnBlobArr[I].CreateInStream(InStr);
+                                    CopyStream(OutStr, InStr);
+                                    AddChunkColumn(ColStoreMgt, I, HeaderBlob);
+                                end;
+                            14:
+                                begin
+                                    // Written with codec global : the dictionary must reach carc.json, even when no own
+                                    // value is a non blank code (sameAs target equal to its source on every row, or
+                                    // all blank sameAs source forced out above). Readers need its code size either way.
+                                    FieldAllEmpty[I] := false;
+                                    // global : the codes, then the escaped values in row order
+                                    EscBlobArr[I].CreateInStream(InStr);
+                                    CopyStream(ColumnOutStrArr[I], InStr);
+                                    AddChunkColumn(ColStoreMgt, I, ColumnBlobArr[I]);
+                                end;
+                            else
+                                AddChunkColumn(ColStoreMgt, I, ColumnBlobArr[I]);
+                        end;
+                    Clear(ColumnBlobArr[I]); // free RAM gradualy
+                    if ColMode[I] = 14 then
+                        Clear(EscBlobArr[I]);
+                    if SameSrc[I] <> 0 then
+                        Clear(FlagBlobArr[I]);
                 end;
-                Clear(ColumnBlobArr[I]); // free RAM gradualy
-            end;
 
-            // Create the file
-            ColStoreMgt.WriteColstoreTo(InStr);
+        // Create the file
+        ColStoreMgt.WriteColstoreTo(ChunkRows, InStr);
+        Clear(ArchiveFile);
+        ArchiveFile."Archive Name" := Archive."Archive Name";
+        ArchiveFile."Archive ID" := Archive."Archive ID";
+        ArchiveFile."Table ID" := Table."Table ID";
+        ArchiveFile."Table Name" := CopyStr(Table."Table Name", 1, MaxStrLen(ArchiveFile."Table Name"));
+        ArchiveFile."Chunk No." := TableChunkNo;
+        ArchiveFile."Column Storage" := true;
+        ArchiveFile."Start Index" := ChunkStartIndex;
+        ArchiveFile."End Index" := ChunkStartIndex + ChunkRows;
+        ArchiveFile."Number Of Recs" := ChunkRows;
+        ArchiveFile."Entity Runs" := CopyStr(ChunkRuns.TrimEnd(';'), 1, MaxStrLen(ArchiveFile."Entity Runs"));
 
-            // Uncompressed signature for integrity check
-            ArchiveFile."Uncompressed MD5 Hash" := Hash.GenerateHash(InStr, HashAlgorithmType::MD5);
-            InStr.ResetPosition();
-            ArchiveFile."Uncompressed Length" := InStr.Length();
+        // Uncompressed signature for integrity check
+        ArchiveFile."Uncompressed MD5 Hash" := CopyStr(Hash.GenerateHash(InStr, HashAlgorithmType::MD5), 1, MaxStrLen(ArchiveFile."Uncompressed MD5 Hash"));
+        InStr.ResetPosition();
+        ArchiveFile."Uncompressed Length" := InStr.Length();
 
-            // Compress whole colstore file
-            ArchiveFile."Compression Mode" := DetectBestCompression(Archive, InStr);
-            ArchiveFile.Data.CreateOutStream(OutStr);
-            AdvCompress.Compress(InStr, OutStr, ArchiveFile."Compression Mode", Archive."Compression Level");
+        // Compress the whole column file
+        ArchiveFile."Compression Mode" := DetectBestCompression(Archive, InStr);
+        ArchiveFile.Data.CreateOutStream(OutStr);
+        AdvCompress.Compress(InStr, OutStr, ArchiveFile."Compression Mode", Archive."Compression Level");
+        Clear(ColStoreMgt); // free ram
 
-            // Free ram
-            Clear(ColstoreBlob);
-            Clear(ColStoreMgt);
-        end else
-        //////// ROW ORIENTED STORAGE ////////
-        begin
-            TempBlobChunk.CreateInStream(InStr);
-            // Hash uncompressed signature for integrity check
-            ArchiveFile."Uncompressed MD5 Hash" := Hash.GenerateHash(InStr, HashAlgorithmType::MD5);
-            InStr.ResetPosition();
-            // Store blob data
-            ArchiveFile."Uncompressed Length" := TempBlobChunk.Length();
-            ArchiveFile.Data.CreateOutStream(OutStr);
-            ArchiveFile."Compression Mode" := DetectBestCompression(Archive, InStr);
-            AdvCompress.Compress(InStr, OutStr, ArchiveFile."Compression Mode", Archive."Compression Level");
-            // Free ram
-            Clear(TempBlobChunk);
-        end;
-
-        // Archive file informations
-        // File name
-        ArchiveFile."File Name" := ArchiveFile."Table Name" + '_' + Format(ArchiveFile."Chunk No.");
-        if ArchiveFile."Column Storage" then
-            ArchiveFile."File Name" += '.colstore';
+        // Entry name (CARC.md §1.1) : ASCII, table number, table name and chunk number ("chunks/17-G_L_Entry-1.col")
+        ArchiveFile."File Name" := 'chunks/' + Format(Table."Table ID", 0, 9) + '-' + EntryNamePart(Table."Table Name") + '-' + Format(TableChunkNo, 0, 9) + '.col';
         case ArchiveFile."Compression Mode" of
             ArchiveFile."Compression Mode"::Gzip:
                 ArchiveFile."File Name" += '.gz';
@@ -1573,11 +1674,7 @@ codeunit 51005 "TOO Pipou Export Data"
                 ArchiveFile."File Name" += '.zst';
             ArchiveFile."Compression Mode"::libbsc:
                 ArchiveFile."File Name" += '.bsc';
-            ArchiveFile."Compression Mode"::kanzi:
-                ArchiveFile."File Name" += '.knz';
         end;
-        ArchiveFile."End Index" := EndIndex;
-        ArchiveFile."Number Of Recs" := ArchiveFile."End Index" - ArchiveFile."Start Index";
         ArchiveFile."Compressed Length" := ArchiveFile.Data.Length();
         if ArchiveFile."Compressed Length" = 0 then
             Error('Error while compressing data stream, received empty result for : File %1, Compression Mode : %2', ArchiveFile."File Name", ArchiveFile."Compression Mode");
@@ -1585,64 +1682,141 @@ codeunit 51005 "TOO Pipou Export Data"
         ArchiveFile.Exported := true;
         ArchiveFile.Insert(false);
 
-        // Update meta about empty columns
-        for I := 1 to FieldsCount do
-            if FieldAllEmpty[I] then begin
-                Tablefields.Get(Archive."Archive ID", Table."Table ID", FieldIDList[I]);
-                Tablefields."Empty In Chunks List" += Format(TableChunkNo) + ',';
-                Tablefields.Modify();
-            end;
-
         // Update thread progression
         Thread."Files Compressed Size (KB)" += ArchiveFile."Compressed Length" / 1024;
         Thread."Files Size (KB)" += ArchiveFile."Uncompressed Length" / 1024;
         Thread.Modify();
         Commit();
     end;
+
+    /// <summary>Adds column C to the chunk ; a sameAs column is its flag bytes, then <paramref name="DataBlob"/> (its own values).</summary>
+    local procedure AddChunkColumn(var ColStoreMgt: Codeunit "TOO CARC colstore Mgt."; C: Integer; var DataBlob: Codeunit "Temp Blob")
+    var
+        InStr: InStream;
+    begin
+        if SameSrc[C] = 0 then begin
+            ColStoreMgt.AddColumn(FieldIDList[C], ModeCodecName(ColMode[C]), DataBlob);
+            exit;
+        end;
+        // CARC.md §8.1 : rows x u8 flag, then the own values (none when every row took the source's value)
+        if DataBlob.Length() > 0 then begin
+            DataBlob.CreateInStream(InStr);
+            CopyStream(FlagOutStrArr[C], InStr);
+        end;
+        ColStoreMgt.AddColumn(FieldIDList[C], ModeCodecName(ColMode[C]), FlagBlobArr[C], FieldIDList[SameSrc[C]]);
+    end;
+
+    /// <summary>Table name as a TAR entry name part : ASCII letters and digits kept, anything else "_", 30 chars max.</summary>
+    local procedure EntryNamePart(Name: Text) Part: Text
+    var
+        AllowedTok: Label 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789', Locked = true;
+        Allowed: Text;
+        P: Integer;
+    begin
+        // "/" would open a folder in the TAR, accents are not ASCII. Readers never parse names (CARC.md §1.1).
+        Allowed := AllowedTok;
+        Name := CopyStr(Name, 1, 30);
+        for P := 1 to StrLen(Name) do
+            if StrPos(Allowed, Name[P]) > 0 then
+                Part += Name[P]
+            else
+                Part += '_';
+    end;
+
+    /// <summary>CARC codec name written in columns.json for a write mode (see ExportTableData).</summary>
+    local procedure ModeCodecName(Mode: Integer): Text
+    begin
+        case Mode of
+            2, 4, 8:
+                exit('varint');
+            3, 5, 7, 9:
+                exit('delta');
+            12:
+                exit('front');
+            13:
+                exit('tabledict');
+            14:
+                exit('global');
+        end;
+        exit('plain');
+    end;
     #endregion
 
     #region Detect Compr
     procedure DetectBestCompression(var Archive: Record "TOO Pipou Archive"; var InStr: InStream) CompressionMode: Enum "TOO Compression Algo."
+    var
+        AdvCompress: Codeunit "TOO Advanced Compression Mgt.";
     begin
-        if InStr.Length() < 1024 then
-            // Bellow < 1 KB : No compresion
-            exit(CompressionMode::None)
-        else
-            if Archive."Prefered Compression Mode" = Archive."Prefered Compression Mode"::"Auto (Cloud)" then
-                // Auto (Cloud)
-                if InStr.Length() < 10240 then
-                    exit(CompressionMode::None)
-                else
-                    exit(CompressionMode::Gzip)
-            else
-                if Archive."Prefered Compression Mode" <> Archive."Prefered Compression Mode"::"Auto (On-Premise)" then
-                    exit(Archive."Prefered Compression Mode")
-                else
-#if ONPREM
-                    // Auto (On-Premise) :
-                    if InStr.Length() < 256 * 1024 then
-                        // 1 KB - 256 KB : zStd (faster for small size, avoid IO overhead)
-                        exit(CompressionMode::zStandard)
-                    else
-                        // Above 256 KB : Extreme uses kanzi, Medium and High use libbsc, zStd last fallback
-                        if (Archive."Compression Level" = Archive."Compression Level"::Extreme) and IsExeAvailable('kanzi.exe') then
-                            exit(CompressionMode::kanzi)
-                        else
-                            if IsExeAvailable('bsc.exe') then
-                                exit(CompressionMode::libbsc)
-                            else
-                                exit(CompressionMode::zStandard);
-#else
+        if InStr.Length() < 256 then
+            // Bellow < 256 B : No compresion
+            exit(CompressionMode::None);
+        if Archive."Prefered Compression Mode" = Archive."Prefered Compression Mode"::"Auto (Cloud)" then begin
+            // Auto (Cloud) : zStandard is pure AL on SaaS (ZstdNet on-premises : same frames, readable everywhere)
+            //   Fast   : Gzip everywhere
+            //   Medium : Gzip below 10 KB, zStandard fast above
+            //   High   : zStandard fast below 10 KB, zStandard medium above (level by size : see
+            //            PureALZstdLevel of "TOO Advanced Compression Mgt.")
+            case Archive."Compression Level" of
+                Archive."Compression Level"::Fast:
                     exit(CompressionMode::Gzip);
+                Archive."Compression Level"::Medium:
+                    if InStr.Length() < AdvCompress.SmallInputSize() then
+                        exit(CompressionMode::Gzip);
+            end;
+            exit(CompressionMode::zStandard);
+        end;
+        if Archive."Prefered Compression Mode" <> Archive."Prefered Compression Mode"::"Auto (On-Premise)" then
+            exit(Archive."Prefered Compression Mode");
+#if ONPREM
+        // Auto (On-Premise) : zStandard below 256 KB (the exe start costs more than it saves) and for Fast,
+        // libbsc -e2 otherwise : the best size / speed compromise on relational table data
+        if (InStr.Length() < 256 * 1024) or (Archive."Compression Level" = Archive."Compression Level"::Fast) then
+            exit(CompressionMode::zStandard);
+        if IsExeAvailable('bsc.exe') then
+            exit(CompressionMode::libbsc);
+        exit(CompressionMode::zStandard);
+#else
+        exit(CompressionMode::Gzip);
 #endif
     end;
 
-    [TryFunction]
-    local procedure TryFormatRecID(var FieldRefRecID: FieldRef; var Formatted: Text)
+    /// <summary>Write order of the columns inside a chunk : same kind together, so their bytes look alike to the compressor.</summary>
+    local procedure ColumnKindRank(FldType: FieldType): Integer
     begin
-        // "var" is not optional here : without it the caller always wrote an empty RecordId
-        Formatted := Format(FieldRefRecID.Value, 0, 9);
+        case FldType of
+            FieldType::Boolean:
+                exit(1);
+            FieldType::Option, FieldType::Integer:
+                exit(2);
+            FieldType::BigInteger, FieldType::Duration:
+                exit(3);
+            FieldType::Decimal:
+                exit(4);
+            FieldType::Date, FieldType::Time, FieldType::DateTime:
+                exit(5);
+            FieldType::DateFormula, FieldType::TableFilter:
+                exit(6);
+            FieldType::Guid:
+                exit(7);
+            FieldType::Code:
+                exit(8);
+            FieldType::Text:
+                exit(9);
+            FieldType::RecordId:
+                exit(10);
+            FieldType::Blob:
+                exit(11);
+            FieldType::Media, FieldType::MediaSet:
+                exit(12);
+        end;
+        exit(MaxColumnKindRank()); // anything else last, in field order
     end;
+
+    local procedure MaxColumnKindRank(): Integer
+    begin
+        exit(13);
+    end;
+
 
 #if ONPREM
     local procedure IsExeAvailable(ExeName: Text): Boolean
@@ -1652,55 +1826,6 @@ codeunit 51005 "TOO Pipou Export Data"
 #endif
     #endregion
 
-    #region Write Empty
-    procedure WriteBinaryEmptyField(FldType: FieldType; var OutStr: OutStream)
-    begin
-        // FldType is the cached FieldRef.Type of that column : constant per column, avoids one FieldRef interop read per record
-        case FldType of
-            FldType::Text,
-            FldType::Code,
-            FldType::DateFormula,
-            FldType::RecordId:
-                OutStr.Write('');
-
-            FldType::Blob,
-            FldType::MediaSet,
-            FldType::Media:
-                OutStr.Write(0);
-
-            FldType::Integer,
-            FldType::Option:
-                OutStr.Write(0);
-
-            FldType::BigInteger,
-            FldType::Duration:
-                OutStr.Write(0L);
-
-            FldType::Date:
-                OutStr.Write(0);
-
-            FldType::Time:
-                OutStr.Write(0);
-
-            FldType::DateTime:
-                OutStr.Write(0L);
-
-            FldType::Boolean:
-                OutStr.Write(ZeroByte);
-
-            FldType::Decimal:
-                OutStr.Write(EmptyDecimal); // 12 bits
-
-            FldType::Guid:
-                OutStr.Write(EmptyGuid); // 16 bits
-            else
-                Error('Field type %1 is not supported for empty binary writting', FldType); // Unknown data type ?
-        end;
-    end;
-    #endregion
-
-
-
     local procedure NewInlineValues(): List of [Text]
     begin
     end;
@@ -1708,86 +1833,107 @@ codeunit 51005 "TOO Pipou Export Data"
     var // ExportTableData variables - 15% faster access via globals
         Tablefields: Record "TOO Pipou Archive Fields";
         StampedFields: Record "TOO Pipou Archive Fields"; // written copy : Tablefields is the unlocked read of the grouping loop
+        TempExpBlob: Record "TOO Temp Blob" temporary; // blob column value, one buffer for every cell
+        ColumnBlobArr: array[500] of Codeunit "Temp Blob";
+        EscBlobArr: array[500] of Codeunit "Temp Blob";   // global codec : escaped values, appended after the codes
+        FlagBlobArr: array[500] of Codeunit "Temp Blob"; // sameAs flags, written before the own values
         RecRef: RecordRef;
         FieldRefArr: array[500] of FieldRef;
-        EnableColStore: Boolean;
-        EnableFieldDict: Boolean;
-        EnableOptDict: Boolean;
-        FieldAllEmpty: array[500] of Boolean;
-        FieldClassified: Boolean;
-        FieldDataClassifed: array[500] of Boolean;
-        FieldIsDict: Boolean;
-        FieldIsOptDict: Boolean;
         FieldRefTypeArr: array[500] of FieldType;
-        DictFirstIdx: Integer; // first index of the FK dictionary encoded columns, they are grouped after the plain ones
-        DictIdx: Integer;
         FieldIDList: array[500] of Integer;
+        ColMode: array[500] of Integer;        // write mode of the column (codec + value type), see ExportTableData
+        ColEmpty: array[500] of Boolean;       // every value of the current chunk is empty : the column is left out
+        FieldAllEmpty: array[500] of Boolean;  // column not written to any chunk of the table so far : FK dictionary "Used" marking
+        PrevBig: array[500] of BigInteger;     // delta codecs : previous value of the chunk
+        PrevText: array[500] of Text;          // front codec : previous value of the chunk
+        ColumnOutStrArr: array[500] of OutStream;
+        EscOutStrArr: array[500] of OutStream;
+        // sameAs (CARC.md §8.1), planned by PlanFromSample
+        SameSrc: array[500] of Integer;        // column -> its sameAs source column, 0 = none
+        IsSameSrc: array[500] of Boolean;      // column is the source of a sameAs : its value of the row is kept below
+        RowDec: array[500] of Decimal;
+        RowDT: array[500] of DateTime;
+        RowGuid: array[500] of Guid;
+        RowText: array[500] of Text;
+        FlagOutStrArr: array[500] of OutStream;
+        SameHit: Boolean;
+        SampleVal: array[200, 1000] of Text;   // PlanFromSample : first rows, sampled column x row
+        // front, inlined in WriteRow
+        EvalPrev: Text;
+        EvalChar: Char;
+        EvalCharBytes, EvalK, EvalKBytes, EvalLen, EvalMax : Integer;
+        LoadFieldIds: List of [Integer];
+        FieldIsDict: Boolean;
         FieldsCount: Integer;
         I: Integer;
-        J: Integer;
-        OptFirstIdx: Integer; // first index of the option dictionary encoded columns, they are grouped at the end
+        K: Integer;
+        EvalBig, EvalBigPrev : BigInteger;
+        EvalBool: Boolean;
+        EvalByte: Byte;
+        EvalDate: Date;
+        EvalDT: DateTime;
+        EvalDec, EvalDecX : Decimal;
+        EvalDur: Duration;
+        EvalGuid: Guid;
+        EvalInt, EvalScale : Integer;
+        EvalLang: Integer;
+        EvalTime: Time;
+        EvalText: Text;
+        BlobInStr: InStream;
+        CarcBaseDT: DateTime;
+        // Table dictionaries (codec tabledict) of the Code/Text columns, reset every chunk
+        LocCount: array[500] of Integer; // entries of the current chunk = last code
+        LocSlot: array[500] of Integer;  // column -> index in the two lists below
+        LocDictCount: Integer;           // columns still dictionary encoded
+        LocDictList: List of [Dictionary of [Text, Integer]];
+        LocValList: List of [List of [Text]];
+        // Companies (CARC entities) and the chunk being filled
+        EntityIds: List of [Integer];
+        EntityNames: List of [Text];
+        TableEntityCount: Integer;
+        CurEntityID: Integer;
+        RunEntity: Integer;
+        RunRows: Integer;
+        ChunkRows: Integer;
+        ChunkStartIndex: Integer;
+        ChunkEntityCount: Integer;
+        ChunkOwn: Boolean;                // the chunk belongs to one company split over several chunks
+        ChunkRuns: Text;
+        TableClosedBytes: BigInteger;
         TableRecPos: Integer;
-        // Field plan, filled by the single pass over the field list and consumed by the three grouping loops
-        PlainClassified: List of [Boolean];
-        DictFieldIds, OptFieldIds, PlainFieldIds : List of [Integer];
-        DictFileNames, OptFileNames : List of [Text];
-        DictFileName: Text;
         UnCheckedPos: Integer;
+        DictIdx: Integer;
+        DictFileName: Text[70];
     // ----------------------------
 
     var
         DictRec: Record "TOO Pipou Archive Dict.";
         ArchiveFile: Record "TOO Pipou Archive Files";
-        ColumnBlobArr: array[500] of Codeunit "Temp Blob";
-        TempBlobChunk: Codeunit "Temp Blob";
-        BlobMgt: Codeunit "TOO Pipou Blob Mgt.";
+        Codec: Codeunit "TOO CARC Codec";
         PipouMgt: Codeunit "TOO Pipou Mgt.";
         ThreadHelper: Codeunit "TOO Pipou Threads Mgt.";
-        AllALTypes: RecordRef;
-        DefBigIntFieldRef, DefCodeFieldRef, DefDateFieldRef, DefDateFormulaFieldRef, DefDateTimeFieldRef, DefDecFieldRef, DefDurFieldRef, DefIntFieldRef, DefRecIDFieldRef, DefTextFieldRef, DefTimeFieldRef : FieldRef;
-        EvalBool: Boolean;
         InlineColumnMissing: Boolean;
         InlineDedup: Boolean;
         EnableArchiveDict: Boolean;
-        EvalDictByte, OneByte, SentinelByte, ZeroByte : Byte;
-        EvalOptByte: Byte;
+        EnableCodecs: Boolean; // false : every column plain (global dictionaries kept), no sample plan
+        EscapeByte, OneByte, ZeroByte : Byte;
+        EvalDictByte: Byte;
         LastThreadUpdateDT: DateTime;
         StartDT: DateTime;
-        EmptyDecimal: Decimal;
         // FK dictionaries filled by the export loop of their own parent : no dedicated read of the parent at all
         InlineDictTables: Dictionary of [Integer, Boolean]; // tables of this thread that carry that job
-        DictIdxByName: Dictionary of [Text, Integer];
-        OptSlotByName: Dictionary of [Text, Integer]; // dictionary file name -> its slot, one slot per distinct enum
-        EmptyGuid: Guid;
+        DictIdxByName: Dictionary of [Text, Integer];       // dictionary file name -> its index in ExpDictList
         BlobMaxSize: Integer;
-        DanglingFKCount: array[1024] of Integer; // sentinel writes per column, reported per field so a bad relation is identifiable
         EvalDictOrd: Integer;
-        EvalOptDense: Integer;
-        EvalOptOrd: Integer;
-        // dictionary file name -> its index in ExpDictList        FieldDictByte: array[1024] of Boolean;
-        FieldDictIdx: array[1024] of Integer;
+        FieldDictIdx: array[500] of Integer;
         InlineCapIdx: array[100] of Integer;  // index in FieldRefArr of the primary key column each dictionary holds
         InlineDictCount: Integer;
-        K: Integer;
-        OptCount: array[1024] of Integer; // column -> member count, the scan bound
-        OptLoad: array[255] of Integer;         // load buffer, copied into the slot row
-        // Option dictionary encoding : real member ordinals in a flat array per distinct enum of the table, and the
-        // hot loop scans it inlined. No List, no hashtable : both would cost an interop crossing per cell.
-        OptOrdinals: array[64, 255] of Integer; // slot -> dense index -> real ordinal
-        OptSlot: array[1024] of Integer;  // column -> slot, 0 = not encoded, every cell sentinels
-        OptSlotCount: Integer;
-        OptSlotMembers: array[64] of Integer;   // member count per slot
-        OptSlotNo: Integer;
         TableChunkNo: Integer;
         ThreadRecProceed: Integer;
-        // FK dictionary encoding : one hashtable for every parent, per column state in flat arrays
-        ExpDictList: List of [Dictionary of [Text, Integer]]; // one hashtable per parent, reached by index from the hot loop
+        // FK dictionaries : one hashtable for every parent
+        ExpDictList: List of [Dictionary of [Text, Integer]];
         InlineFieldNos: List of [Integer];
         InlineValues: List of [List of [Text]];             // one value list per dictionary of the table being exported
         InlineFileNames: List of [Text];
-        ChunkOutStr: OutStream;
-        ColumnOutStrArr: array[512] of OutStream;
-        EvalDictText, EvalText : Text;
-        CR: Text[1];
-        LF: Text[1];
+        EvalDictText: Text;
 }

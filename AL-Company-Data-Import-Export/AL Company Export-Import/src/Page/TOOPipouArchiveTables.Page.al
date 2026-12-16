@@ -1,7 +1,7 @@
 page 51009 "TOO Pipou Archive Tables"
 {
     ApplicationArea = All;
-    Caption = 'Company Archive Tables';
+    Caption = 'Pipou Archive Tables', Comment = 'Tables d’archives Pipou';
     DeleteAllowed = false;
     InsertAllowed = false;
     PageType = List;
@@ -43,6 +43,8 @@ page 51009 "TOO Pipou Archive Tables"
                 }
                 field("Matched Table ID"; Rec."Matched Table ID") { }
                 field("Matched Table Name"; Rec."Matched Table Name") { }
+                field("Indexes Disabled"; Rec."Indexes Disabled") { }
+                field("Disabled Indexes Count"; Rec."Disabled Indexes Count") { }
                 field("Is Dictionary Source"; Rec."Is Dictionary Source") { }
                 field("Dictionary Entry Count"; Rec."Dictionary Entry Count") { }
 

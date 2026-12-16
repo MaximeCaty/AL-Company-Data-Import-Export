@@ -23,12 +23,12 @@ page 51018 "TOO Pipou Import Asst. Setup"
                 group(Group10)
                 {
                     Caption = 'Let''s Go', Comment = 'C''est parti';
-                    InstructionalText = 'Welcome to the Company data import wizard. Fill in the informations at each step until you see the “Start Import” button.';
+                    InstructionalText = 'Welcome to the Company data import wizard. Fill in the informations at each step until you see the “Start Import” button.', Comment = 'Bienvenue dans l''assistant d''import de données sociétés. Remplissez les informations à chaque étape jusqu''à voir le bouton "Lancer l''import".';
                 }
                 group(Group11)
                 {
                     Caption = '', Locked = true;
-                    InstructionalText = 'The import process will start once you press the button in last step.';
+                    InstructionalText = 'The import process will start once you press the button in last step.', Comment = 'Le processus d''import débutera après avoir cliquer sur le bouton en dermière étape.';
                 }
                 group(Group12)
                 {
@@ -41,12 +41,13 @@ page 51018 "TOO Pipou Import Asst. Setup"
             #region Step2 File
             group(Step2)
             {
-                Caption = 'Archive File';
-                InstructionalText = 'Specify the archive file to import from.';
+                Caption = 'Archive File', Comment = 'Choix du fichier à importer';
+                InstructionalText = 'Specify the archive file to import from.', Comment = 'Spécifier le fichier à importer.';
                 Visible = Step2Visible;
 
                 field(UploadNewfile; UploadNewFileLbl)
                 {
+                    ToolTip = 'Opens a dialog to upload a new archive file.', Comment = 'Permet de téléverser un nouveau fichier d''archive depuis une boîte de dialogue.';
                     Editable = false;
                     ShowCaption = false;
 
@@ -58,19 +59,22 @@ page 51018 "TOO Pipou Import Asst. Setup"
                 }
                 field(OrLbl; OrLbl)
                 {
+                    ToolTip = 'Separates the two ways to choose the archive: an existing uploaded file or a new upload.', Comment = 'Indique les deux façons de choisir l''archive : un fichier déjà téléversé ou un nouveau téléversement.';
                     Editable = false;
                     ShowCaption = false;
                 }
 
                 field(SelectExistingFile; SelectExistingFileLbl)
                 {
+                    ToolTip = 'Introduces the choice of an archive file that was already uploaded.', Comment = 'Indique le choix d''un fichier d''archive déjà téléversé, proposé juste en dessous.';
                     Editable = false;
                     ShowCaption = false;
                 }
 
                 field(ArchiveName; ArchiveName)
                 {
-                    Caption = 'Archive File';
+                    Caption = 'Archive File', Comment = 'Choix du fichier à importer';
+                    ToolTip = 'Specifies the uploaded archive file to import, among those not yet imported or only partially imported.', Comment = 'Spécifie le fichier d''archive téléversé à importer, parmi ceux pas encore importés ou partiellement importés.';
                     NotBlank = true;
                     ShowMandatory = true;
                     TableRelation = "TOO Pipou Archive"."Archive Name" where("Process Status" = filter(" " | "✅ Partially Imported"));
@@ -79,7 +83,7 @@ page 51018 "TOO Pipou Import Asst. Setup"
                     var
                         PipouChunks: Record "TOO Pipou Archive Files";
                         Logs: Record "TOO Pipou Import Log";
-                        ConfResetImport: Label 'The archive data %1 as already been fully imported in company %2. Would you like to reset this archive import and start over ?';
+                        ConfResetImportQst: Label 'The archive data %1 as already been fully imported in company %2. Would you like to reset this archive import and start over ?', Comment = 'Les données d’archivage %1 ont déjà été entièrement importées dans l’entreprise %2. Vous souhaitez réinitialiser cette importation d’archives et recommencer ?';
                     begin
                         Rec.SetRange("Archive Name", ArchiveName);
                         Rec.FindFirst();
@@ -87,7 +91,7 @@ page 51018 "TOO Pipou Import Asst. Setup"
 
                         // Ask to reset import ?
                         if Rec."Process Status" = Rec."Process Status"::"✅ Imported" then
-                            if Confirm(StrSubstNo(ConfResetImport, ArchiveName, Rec."Import Destination Company")) then begin
+                            if Confirm(StrSubstNo(ConfResetImportQst, ArchiveName, Rec."Import Destination Company")) then begin
                                 Rec."Process Status" := Rec."Process Status"::" ";
                                 Rec."Import Destination Company" := Rec."Import Destination Company";
                                 Rec.Modify();
@@ -112,15 +116,65 @@ page 51018 "TOO Pipou Import Asst. Setup"
             #region Step3 Dest. & Info
             group(Step3)
             {
-                Caption = 'Destination', Comment = 'Déstination';
+                Caption = 'Source and destination', Comment = 'Source et destination';
                 InstructionalText = 'Specify the company where you like to import the datas, existing or new (it will be created empty). Select tables to import in next step.', Comment = 'Spécifier la société ou importer les données, existante ou nouvelle (elle sera créée vide). Le choix des tables a importer a la prochaine étape.';
                 Visible = Step3Visible;
+
+                group(SourceGrp)
+                {
+                Caption = 'Source', Comment = 'Source';
+
+                field(SourceCompany; Rec."Import Entity Name")
+                {
+                    Caption = 'Source Company', Comment = 'Société source';
+                    Editable = SourceEditable; // an archive holding one company : nothing to pick
+                    ShowMandatory = true;
+
+                    trigger OnValidate()
+                    var
+                        ArchFiles: Record "TOO Pipou Archive Files";
+                        ArchEntity: Record "TOO Pipou Archive Entity";
+                        EntityID: Integer;
+                        EntityFound: Boolean;
+                    begin
+                        if Evaluate(EntityID, Rec."Import Entity Name") then begin
+                            ArchEntity.SetRange("Archive ID", Rec."Archive ID");
+                            ArchEntity.SetRange("Entity ID", EntityID);
+                            if ArchEntity.FindFirst() then begin
+                                Rec."Import Entity Name" := ArchEntity."Company Name";
+                                Rec."Import Entity ID" := ArchEntity."Entity ID";
+                                EntityFound := true;
+                            end;
+                        end;
+
+                        if not EntityFound then begin
+                            ArchEntity.SetRange("Archive ID", Rec."Archive ID");
+                            ArchEntity.SetRange("Company Name", Rec."Import Entity Name");
+                            if ArchEntity.FindFirst() then begin
+                                Rec."Import Entity Name" := ArchEntity."Company Name";
+                                Rec."Import Entity ID" := ArchEntity."Entity ID";
+                                EntityFound := true;
+                            end;
+                        end;
+
+                        // Another company of the archive : every chunk is to be read again
+                        if EntityFound then begin
+                            ArchFiles.SetRange("Archive ID", Rec."Archive ID");
+                            ArchFiles.ModifyAll(Imported, false);
+                            Rec.Modify();
+                        end;
+                    end;
+                }
+                }
+                group(DestinationGrp)
+                {
+                Caption = 'Destination', Comment = 'Destination';
 
                 field(DestinationType; DestinationType)
                 {
                     Caption = 'Destination Type', Comment = 'Type de destination';
                     OptionCaption = 'New Company,Existing Company', Comment = 'Nouvelle société,Société existante';
-                    ToolTip = 'Specify if the data must be imported in a new company, created empty at import start, or in an existing company whose data will be erased.';
+                    ToolTip = 'Specifies whether the data is imported into a new company, created empty at import start (New Company), or into an existing company whose data will be erased (Existing Company).', Comment = 'Spécifie si les données sont importées dans une nouvelle société, créée vide au début de l''import (Nouvelle société), ou dans une société existante dont les données seront effacées (Société existante).';
 
                     trigger OnValidate()
                     begin
@@ -143,15 +197,14 @@ page 51018 "TOO Pipou Import Asst. Setup"
                         Caption = 'New Company Name', Comment = 'Nom de la nouvelle société';
                         NotBlank = true;
                         ShowMandatory = true;
-                        DrillDown = false;
-                        Lookup = false;
+
 
                         trigger OnValidate()
                         var
                             Company: Record Company;
                         begin
                             if Company.Get(Rec."Import Destination Company") then
-                                Error(ErrCompanyAlreadyExists, Rec."Import Destination Company");
+                                Error(CompanyAlreadyExistsErr, Rec."Import Destination Company");
                         end;
                     }
                 }
@@ -174,37 +227,38 @@ page 51018 "TOO Pipou Import Asst. Setup"
                             Company: Record Company;
                         begin
                             if not Company.Get(Rec."Import Destination Company") then
-                                Error(ErrCompanyDoesNotExist, Rec."Import Destination Company");
+                                Error(CompanyDoesNotExistErr, Rec."Import Destination Company");
                         end;
                     }
                 }
 
                 field(DeleteData; Rec.DeleteData)
                 {
-                    ToolTip = 'Clean any existing table data before importing. The import will fail if any inserted record already exists, leave it to true unless you are importing a differential data file.';
                     Visible = ExistingCompanyVisible;
+                }
                 }
 
 #if ONPREM
                 group(ImportDataAcessGroup)
                 {
                     Caption = '', Locked = true;
-                    InstructionalText = 'Select the method to import data.';
+                    InstructionalText = 'Select the method to import data.', Comment = 'Sélectionnez la méthode d’importation des données.';
 
                     field(ImportMethod; ImportMethod)
                     {
-                        Caption = 'Database Access';
-                        ToolTip = 'Specify the method used to import the datas. For OnPremise instance, SQLBulkCopy is 3x faster and bypass any Business Central events and trigger, and can also import audit fields.';
+                        Caption = 'Database Access', Comment = 'Acces a la base de donnees.';
+                        ToolTip = 'Specifies the method used to import the data; on-premises, SQLBulkCopy (native .NET engine) is several times faster, bypasses Business Central events and triggers, and can import audit fields.', Comment = 'Spécifie la méthode d''import des données ; en on-premise, SQLBulkCopy (moteur .NET natif) est plusieurs fois plus rapide, ignore les événements et triggers de Business Central et peut importer les champs d''audit.';
 
                         trigger OnValidate()
                         var
                             ChangeLogSetup: Record "Change Log Setup";
+                            Company: Record Company;
                         begin
                             Rec."Import Use SQL Bulk" := (ImportMethod = ImportMethod::"DotNet SqlBulkCopy");
                             Rec.Modify();
 
-                            // Verify that change log is OFF in target company
-                            if ImportMethod = ImportMethod::"AL Record.Insert" then begin
+                            // Verify that change log is OFF in target company (a new company is only created at import start : nothing to check)
+                            if (ImportMethod = ImportMethod::"AL Record.Insert") and Company.Get(Rec."Import Destination Company") then begin
                                 ChangeLogSetup.ChangeCompany(Rec."Import Destination Company");
                                 if ChangeLogSetup.Get() then
                                     ChangeLogSetup.TestField("Change Log Activated", false);
@@ -216,11 +270,11 @@ page 51018 "TOO Pipou Import Asst. Setup"
 
                 group(Info)
                 {
-                    Caption = 'Archive information';
+                    Caption = 'Archive information', Comment = 'Informations sur l''archive';
 
                     group(ExportFrom)
                     {
-                        Caption = 'Exported From';
+                        Caption = 'Exported From', Comment = 'Exporté depuis';
 
                         field("Exported From Company"; Rec."Exported From Company")
                         {
@@ -233,22 +287,28 @@ page 51018 "TOO Pipou Import Asst. Setup"
                     }
                     group(DataCont)
                     {
-                        Caption = 'Data content';
-                        field("Prefered Compression Mode"; Rec."Prefered Compression Mode")
+                        Caption = 'Data content', Comment = 'Contenu des données';
+                        field("Compression Preset"; Rec."Compression Preset")
                         {
                             Editable = false;
                         }
                         field("Total Tables"; Format(Rec."Total Tables", 0, '<Sign><Integer Thousand><1000Character, >'))
                         {
+                            Caption = 'Total Tables', Comment = 'Nb. Tables';
+                            ToolTip = 'Shows the total number of tables contained in the archive.', Comment = 'Affiche le nombre total de tables contenues dans l''archive.';
                             Editable = false;
 
                         }
                         field("Total Records"; Format(Rec."Total Records", 0, '<Sign><Integer Thousand><1000Character, >'))
                         {
+                            Caption = 'Total Records', Comment = 'Nb. Enregistrements';
+                            ToolTip = 'Shows the total number of records contained in the archive.', Comment = 'Affiche le nombre total d''enregistrements contenus dans l''archive.';
                             Editable = false;
                         }
                         field("Files Compressed Size (KB)"; Format(Rec."Files Compressed Size (KB)", 0, '<Sign><Integer Thousand><1000Character, >'))
                         {
+                            Caption = 'Files Compressed Size (KB)', Comment = 'Taille compressée des fichiers (Ko)';
+                            ToolTip = 'Shows the compressed size of the archive files, in KB.', Comment = 'Affiche la taille compressée des fichiers de l''archive, en Ko.';
                             Editable = false;
                         }
                         field("Compression Ratio (%)"; Rec."Compression Ratio (%)")
@@ -294,6 +354,7 @@ page 51018 "TOO Pipou Import Asst. Setup"
                     field(CompanyTotalTables; CompanyTotalTables)
                     {
                         Caption = 'Tables Selected', Comment = 'Nb. Tables sélectionnées';
+                        ToolTip = 'Shows the number of tables selected for import.', Comment = 'Affiche le nombre de tables sélectionnées pour l''import.';
                         Editable = false;
                     }
                 }
@@ -322,6 +383,7 @@ page 51018 "TOO Pipou Import Asst. Setup"
             action(Back)
             {
                 Caption = 'Previous', Comment = 'Précédent';
+                ToolTip = 'Go back to the previous step of the import assistant.', Comment = 'Revenez à l''étape précédente de l''assistant d''import.';
                 Enabled = BackEnable;
                 Image = PreviousRecord;
                 InFooterBar = true;
@@ -334,6 +396,7 @@ page 51018 "TOO Pipou Import Asst. Setup"
             action(Next)
             {
                 Caption = 'Next', Comment = 'Suivant';
+                ToolTip = 'Go to the next step of the import assistant.', Comment = 'Passez à l''étape suivante de l''assistant d''import.';
                 Enabled = NextEnable;
                 Image = NextRecord;
                 InFooterBar = true;
@@ -346,6 +409,7 @@ page 51018 "TOO Pipou Import Asst. Setup"
             action(Finish)
             {
                 Caption = 'Start Import 🚀', Comment = 'Lancer l''import 🚀';
+                ToolTip = 'Start importing the data of the selected archive into the chosen company.', Comment = 'Lancez l''import des données de l''archive sélectionnée dans la société choisie.';
                 Enabled = FinishEnable;
                 InFooterBar = true;
 
@@ -379,16 +443,18 @@ page 51018 "TOO Pipou Import Asst. Setup"
 
     trigger OnOpenPage()
     var
+#if ONPREM
         Mgt: Codeunit "TOO Pipou Mgt.";
+#endif
         ThreadMgt: Codeunit "TOO Pipou Threads Mgt.";
 #if not ONPREM
         WriteInsideTryFunctionEnabled: Codeunit "TOO WriteInsideTryEnabled";
-        WriteInTryMusTBeEnabled: Label 'The service instance does not allow transaction inside TryFunction, this must be enabled to run this process.\Use Business Central Administration Shell to set this configuration :\Powershell:\Set-NavServerConfiguration InstanceName -KeyName DisableWriteInsideTryFunctions -KeyValue false \-\Restarting Business Central service is required after this change.';
+        WriteInTryMustBeEnabledErr: Label 'The service instance does not allow transaction inside TryFunction, this must be enabled to run this process.\Use Business Central Administration Shell to set this configuration :\Powershell:\Set-NavServerConfiguration InstanceName -KeyName DisableWriteInsideTryFunctions -KeyValue false \-\Restarting Business Central service is required after this change.', Comment = 'L''instance de service n''autorise pas les transactions dans une TryFunction, cette option doit être activée pour exécuter ce traitement.\Utilisez l''interface d''administration de Business Central pour modifier cette configuration :\Powershell:\Set-NavServerConfiguration InstanceName -KeyName DisableWriteInsideTryFunctions -KeyValue false \-\Le redémarrage du service Business Central est nécessaire après cette modification.';
 #endif
     begin
 #if not ONPREM
         if not WriteInsideTryFunctionEnabled.Run() then
-            Error(WriteInTryMusTBeEnabled);
+            Error(WriteInTryMustBeEnabledErr);
         ThreadMgt.CheckThreadsRunning();
 #endif
         if (Rec."Archive Name" <> '') then
@@ -435,8 +501,23 @@ page 51018 "TOO Pipou Import Asst. Setup"
         ExistingCompanyVisible := not NewCompanyVisible;
     end;
 
+    /// <summary>An archive holding one company : set as the source and locked. Covers archives uploaded before this rule.</summary>
+    local procedure SetSource()
+    var
+        PrevName: Text;
+    begin
+        SourceEditable := true;
+        if IsNullGuid(Rec."Archive ID") or (Rec."Archive Name" = '') then
+            exit;
+        PrevName := Rec."Import Entity Name";
+        SourceEditable := not Rec.SetSingleEntityAsSource();
+        if Rec."Import Entity Name" <> PrevName then
+            Rec.Modify();
+    end;
+
     local procedure ShowStep3()
     begin
+        SetSource();
         SetDestinationVisibility();
         Step3Visible := true;
         NextEnable := true;
@@ -459,11 +540,6 @@ page 51018 "TOO Pipou Import Asst. Setup"
         ArchiveTables.SetRange("Archive ID", Rec."Archive ID");
         ArchiveTables.SetRange("Select For Import", true);
         CompanyTotalTables := ArchiveTables.Count();
-        CompanyTotalRecords := 0;
-        if ArchiveTables.FindSet() then
-            repeat
-                CompanyTotalRecords += ArchiveTables."No. of Records";
-            until ArchiveTables.Next() = 0;
 
         Step5Visible := true;
         BackEnable := true;
@@ -477,16 +553,16 @@ page 51018 "TOO Pipou Import Asst. Setup"
         // Controls 2
         if (Step = 2) and not Backwards then
             if Rec."Archive Name" = '' then
-                Error(ErrSelectArchiveFirst);
+                Error(SelectArchiveFirstErr);
         // Controls 3
         if (Step = 3) and not Backwards then
             if Rec."Import Destination Company" = '' then
-                Error(ErrSelectCompany);
+                Error(SelectCompanyErr);
         // Control 4
         if (Step = 4) and not Backwards then begin
             ArchTables.SetRange("Select For Import", true);
             if ArchTables.IsEmpty() then
-                Error(ErrNoTableSelect);
+                Error(NoTableSelectErr);
         end;
 
         if Backwards then
@@ -504,15 +580,15 @@ page 51018 "TOO Pipou Import Asst. Setup"
         Import: Codeunit "TOO Pipou Import Multithreads";
         StartDT: DateTime;
         ErrCount, WarnCount : Integer;
-        ImportFinishedLbl: Label 'The import has completed in %1.\ Warnings : %2 \ Errors : %3 \ Open the log page ?';
-        CreatingCompanyLabel: Label 'Preparing empty company "%1"...';
+        ImportFinishedLbl: Label 'The import has completed in %1.\ Warnings : %2 \ Errors : %3 \ Open the log page ?', Comment = 'L''importation s''est terminée dans %1.\ warnings : %2 \ errors : %3 \ open the log page ?';
+        CreatingCompanyMsg: Label 'Preparing empty company "%1"...', Comment = 'Préparation de la société vide "%1"...';
         Win: Dialog;
     begin
         // Create the destination company, empty (no setup data, the archive brings it)
         if DestinationType = DestinationType::"New Company" then begin
             if Company.Get(Rec."Import Destination Company") then
-                Error(ErrCompanyAlreadyExists, Rec."Import Destination Company");
-            Win.Open(StrSubstNo(CreatingCompanyLabel, Rec."Import Destination Company"));
+                Error(CompanyAlreadyExistsErr, Rec."Import Destination Company");
+            Win.Open(StrSubstNo(CreatingCompanyMsg, Rec."Import Destination Company"));
             Company.Init();
             Company.Name := Rec."Import Destination Company";
             Company.Insert(true);
@@ -573,23 +649,23 @@ page 51018 "TOO Pipou Import Asst. Setup"
         NewCompanyVisible: Boolean;
         NextEnable: Boolean;
         PressedImport: Boolean;
+        SourceEditable: Boolean;
         Step1Visible: Boolean;
         Step2Visible: Boolean;
         Step3Visible: Boolean;
         Step4Visible: Boolean;
         Step5Visible: Boolean;
-        CompanyTotalRecords: Integer;
         CompanyTotalTables: Integer;
         OpenAtStep: Integer;
         Step: Integer;
-        ErrCompanyAlreadyExists: Label 'Company %1 already exists. Choose another name or select the destination type "Existing Company".', Comment = 'La société %1 existe déjà. Choisissez un autre nom ou sélectionnez le type de destination "Société existante".';
-        ErrCompanyDoesNotExist: Label 'Company %1 does not exist. Select the destination type "New Company" to create it.', Comment = 'La société %1 n''existe pas. Sélectionnez le type de destination "Nouvelle société" pour la créer.';
-        ErrNoTableSelect: Label 'You must select at least one table to import data from.';
-        ErrSelectArchiveFirst: Label 'You must select an archive file to import data from.';
-        ErrSelectCompany: Label 'You must select the destination company to import data to.';
-        OrLbl: Label '---- OR ----';
-        SelectExistingFileLbl: Label 'Select existing uploaded file :';
-        UploadNewFileLbl: Label 'Upload a new file';
+        CompanyAlreadyExistsErr: Label 'Company %1 already exists. Choose another name or select the destination type "Existing Company".', Comment = 'La société %1 existe déjà. Choisissez un autre nom ou sélectionnez le type de destination "Société existante".';
+        CompanyDoesNotExistErr: Label 'Company %1 does not exist. Select the destination type "New Company" to create it.', Comment = 'La société %1 n''existe pas. Sélectionnez le type de destination "Nouvelle société" pour la créer.';
+        NoTableSelectErr: Label 'You must select at least one table to import data from.', Comment = 'Vous devez sélectionner au moins une table pour importer des données.';
+        SelectArchiveFirstErr: Label 'You must select an archive file to import data from.', Comment = 'Vous devez sélectionner un fichier d''archive à partir duquel importer des données.';
+        SelectCompanyErr: Label 'You must select the destination company to import data to.', Comment = 'Vous devez sélectionner la société de destination vers laquelle importer les données.';
+        OrLbl: Label '---- OR ----', Comment = '---- OU ----';
+        SelectExistingFileLbl: Label 'Select existing uploaded file :', Comment = 'Sélectionner un fichier téléversé existant :';
+        UploadNewFileLbl: Label 'Upload a new file', Comment = 'Téléverser une Archive';
         DestinationType: Option "New Company","Existing Company";
         ImportMethod: Option "AL Record.Insert","DotNet SqlBulkCopy";
         ArchiveName: Text;

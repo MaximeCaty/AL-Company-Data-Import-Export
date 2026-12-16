@@ -6,17 +6,25 @@ codeunit 51004 "TOO Pipou Mgt."
     begin
         CR[1] := 13;
         LF[1] := 10;
-        OneByte := 1;
-        BlobMaxSize := SetBlobMaxSize;
         ClassifiedDataHandling := ClassifiedDataExportHandling;
     end;
 
     procedure ArchiveFormatVersion(): Integer
     begin
-        // 2 : may carry FK dictionaries, and "Use Dictionary" is stamped by the export with the encoding the column
-        //     actually got, so the import reads it instead of replaying the export rules.
-        // 0 : no dictionaries, and no version written on the archive at all.
-        exit(2);
+        // CARC major version (CARC.md §2) : written in carc.json, a reader rejects any other
+        exit(1);
+    end;
+
+    /// <summary>CARC mixed chunk budget (CARC.md §3.3) : the most a single company import decodes for nothing.</summary>
+    procedure MixedChunkMaxSize(): Integer
+    begin
+        exit(8 * 1024 * 1024);
+    end;
+
+    /// <summary>Rows per chunk : also bounds the import, which decodes a chunk whole.</summary>
+    procedure ChunkMaxRows(): Integer
+    begin
+        exit(1000000);
     end;
 
     procedure IsFieldAnonymized(var ArchiveField: Record "TOO Pipou Archive Fields"; ClassifiedHandling: Option Keep,Empty,Randomize): Boolean
@@ -179,8 +187,6 @@ codeunit 51004 "TOO Pipou Mgt."
         This codeunit is intensively called (per field) therefore declaring them in local have poor performance
     */
     var
-        OneByte: Byte;
-        BlobMaxSize: Integer;
         ClassifiedDataHandling: Option Keep,Empty,Randomize;
         CR: Text[1];
         LF: Text[1];

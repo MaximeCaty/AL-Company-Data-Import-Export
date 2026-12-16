@@ -1,7 +1,7 @@
 page 51015 "TOO Pipou Export Fields"
 {
     ApplicationArea = All;
-    Caption = 'Tables Fields';
+    Caption = 'Tables Fields', Comment = 'Champs des tables';
     InsertAllowed = false;
     ModifyAllowed = false;
     PageType = List;

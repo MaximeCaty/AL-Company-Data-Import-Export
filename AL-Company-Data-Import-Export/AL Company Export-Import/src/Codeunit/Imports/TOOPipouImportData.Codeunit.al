@@ -89,8 +89,8 @@ tabledata "Workflow Step Argument Archive" = rimd,
     trigger OnRun()
     var
         Archive: Record "TOO Pipou Archive";
+        ArchEntity: Record "TOO Pipou Archive Entity";
         ArchiveFile: Record "TOO Pipou Archive Files";
-        ArchiveTables: Record "TOO Pipou Archive Tables";
         OtherThreads: Record "TOO Pipou Thread";
         IgnoreEvents: Codeunit "TOO Pipou Import Events";
     begin
@@ -109,19 +109,21 @@ tabledata "Workflow Step Argument Archive" = rimd,
         Archive.Get(Rec."Archive Name", Rec."Archive ID");
         PipouMgt.Initialize(1024 * 1024 * 100, Archive.ClassifiedDataHandling); // 100 MB max blob import
         BindSubscription(IgnoreEvents);
+        IgnoreEvents.SuspendStandardSubscribers();
+        TotalProceedWeight := 0;
+        TotalProceedCost := 0;
+        RowFixedCost := ThreadsMgt.ArchiveRowFixedCost(Archive."Archive ID");
 
         LastThreadUpdateDT := CurrentDateTime;
-        // Loop Files to import
-        if ArchiveFile.FindSet() then
-            repeat
-                ArchiveTables.ReadIsolation := ArchiveTables.ReadIsolation::ReadUncommitted;
-                ArchiveTables.Get(ArchiveFile."Archive ID", ArchiveFile."Table ID");
-                IgnoreEvents.SetCurrentTableNo(ArchiveFile."Table ID");
-                if not ImportTableData(Rec, Archive, ArchiveFile, ArchiveTables) then
-                    PipouMgt.LogALErrorMessage(ArchiveFile, GetLastErrorText(), GetLastErrorCallStack());
+        // Users first : their rows build the security ID map applied to the tables keyed by user (access control...),
+        // all on the same thread (see CreateImportThreads)
+        ArchiveFile.SetRange("Matched Table ID", Database::User);
+        ImportFiles(Rec, Archive, ArchiveFile, IgnoreEvents);
+        ArchiveFile.SetFilter("Matched Table ID", '<>%1', Database::User);
+        ImportFiles(Rec, Archive, ArchiveFile, IgnoreEvents);
+        ArchiveFile.SetRange("Matched Table ID");
 
-            until ArchiveFile.Next() = 0;
-
+        IgnoreEvents.ResumeStandardSubscribers();
         UnbindSubscription(IgnoreEvents);
 
         // All thread completed, update archive status + remove threads
@@ -141,6 +143,7 @@ tabledata "Workflow Step Argument Archive" = rimd,
             if Archive."Process Started At" <> 0DT then
                 Archive."Import Duration" := CurrentDateTime - Archive."Process Started At";
             Archive.Modify();
+            ArchEntity.MarkImported(Archive);
             if Archive."Import Use SQL Bulk" then
                 SelectLatestVersion(); // clear instance cache to force SQL table re-read
             // Remove all threads later
@@ -156,1277 +159,332 @@ tabledata "Workflow Step Argument Archive" = rimd,
             Commit();
         end;
     end;
+
+    local procedure ImportFiles(var Thread: Record "TOO Pipou Thread"; var Archive: Record "TOO Pipou Archive"; var ArchiveFile: Record "TOO Pipou Archive Files"; var IgnoreEvents: Codeunit "TOO Pipou Import Events")
+    var
+        ArchiveTables: Record "TOO Pipou Archive Tables";
+        ChunkStartedAt: DateTime;
+        EntityRows: Integer;
+    begin
+        if ArchiveFile.FindSet() then
+            repeat
+                ArchiveTables.ReadIsolation := ArchiveTables.ReadIsolation::ReadUncommitted;
+                ArchiveTables.Get(ArchiveFile."Archive ID", ArchiveFile."Table ID");
+                IgnoreEvents.SetCurrentTableNo(ArchiveFile."Table ID");
+                // Progress in row weight (bytes of the decoded chunk per row, as "TOO Pipou Threads Mgt." totals it) :
+                // counted batch by batch by ImportTableData on the rows of the imported company, the rest of a chunk
+                // skipped or failed is added once it is over, so that the thread ends on its total
+                RowWeight := ThreadsMgt.ChunkRowWeight(ArchiveFile."Uncompressed Length", ArchiveFile."Number Of Recs");
+                RowCost := ThreadsMgt.ChunkRowCost(RowWeight, RowFixedCost, ThreadsMgt.TableKeyWeight(ArchiveFile."Archive ID", ArchiveFile."Table ID", KeyWeightCache)); // time cost, for the remaining duration
+                ChunkWeightDone := 0;
+                ChunkCostDone := 0;
+                ChunkStartedAt := CurrentDateTime();
+                if not ImportTableData(Thread, Archive, ArchiveFile, ArchiveTables) then
+                    PipouMgt.LogALErrorMessage(ArchiveFile, GetLastErrorText(), GetLastErrorCallStack());
+                LogChunkTiming(ArchiveFile, ChunkStartedAt);
+                EntityRows := EntityRowCount(ArchiveFile, ArchiveTables.DataPerCompany, Archive."Import Entity ID");
+                TotalProceedWeight += ThreadsMgt.ChunkWeight(EntityRows, RowWeight) - ChunkWeightDone;
+                TotalProceedCost += ThreadsMgt.ChunkWeight(EntityRows, RowCost) - ChunkCostDone;
+            until ArchiveFile.Next() = 0;
+        Thread."Weight Proceed" := TotalProceedWeight;
+        Thread."Cost Proceed" := TotalProceedCost;
+    end;
     #endregion
 
     #region Import Table
+    // CARC reader (CARC.md). Every column of the chunk the import needs gets a decoder slot : the mapped fields, plus the
+    // sources of their sameAs / diffOf modifiers, sources first. Rows are decoded in order (every codec is sequential),
+    // only the rows of the imported company are inserted.
     [TryFunction]
     local procedure ImportTableData(var Thread: Record "TOO Pipou Thread"; var Archive: Record "TOO Pipou Archive"; var ArchiveFile: Record "TOO Pipou Archive Files"; var Table: Record "TOO Pipou Archive Tables")
     var
         Fields: Record Field;
         TableMeta: Record "Table Metadata";
         ArchiveFields: Record "TOO Pipou Archive Fields";
-        LockedArchiveFile: Record "TOO Pipou Archive Files"; // used for row-level locking on Modify (BC 23 has no tristate locking)
         ArchiveTable: Record "TOO Pipou Archive Tables";
-        Hash: Codeunit "Cryptography Management";
-        TempBlob: Codeunit "Temp Blob";
+        ArchEntity: Record "TOO Pipou Archive Entity";
         EmptyRecID: RecordId;
         RecordRef: RecordRef;
-        MatchedFieldRef: array[500] of FieldRef; // FieldRef per matched column, valid for the whole chunk : one record buffer reused
-        OrigFlatFieldRef: array[500] of FieldRef; // same, indexed by original (archive) field position
-        DataHasSystemAuditFields: Boolean;
-        EnableFieldDict, UseSQL : Boolean;
-        EnableOptDict: Boolean;
-        FieldIsDict: Boolean;
-        FieldIsOptDict: Boolean;
-        LegacyDictFlags: Boolean; // archive older than the stamped encoding flags : replay the export grouping rules
-        FieldsMatchedColumnEmpty: array[500] of Boolean;
-        FieldsMatchedPartOfPK: array[500] of Boolean;
-        FieldsOriginalColumnEmpty: array[500] of Boolean;
-        OptSlotByName: Dictionary of [Text, Integer]; // dictionary file name -> its slot, one slot per distinct enum
-        FieldsMatchedTypes: array[500] of Enum "TOO Fields Types";
-        OrigFlatType: array[500] of Enum "TOO Fields Types";
-        MatchedFieldRefType: array[500] of FieldType; // FieldRef.Type per matched column, cached for the hot field loop
-        OrigFlatFieldRefType: array[500] of FieldType; // same, indexed by original (archive) field position
-        LocalUserSecId: Guid;
-        CompressedInstr: InStream;
-        DataInStream: InStream;
-        DictBase: Integer;
-        DictFirstIdx: Integer; // first matched index of the FK dictionary columns, grouped after the plain ones
-        FieldInDataCount: Integer;
-        FieldMatchedCount: Integer;
-        FieldPass: Integer; // column group of the field being read : plain, FK dictionary, option dictionary
-        FieldsMatchedDictBase: array[500] of Integer; // base offset of this column's dictionary inside DictFlat
-        FieldsMatchedID: array[500] of Integer;
-        FieldsMatchedLen: array[500] of Integer;
-        FieldsMatchedOriginalIndex: array[500] of Integer;
-        FieldsOriginalIDList: array[500] of Integer;
-        FieldsOriginalMatchedIndex: array[500] of Integer;
-        FieldsOriginalTypeList: array[500] of Integer;
+        IsMediaTable: Boolean;
+        IsUserTable: Boolean;
         FileRecordPosition: Integer;
-        I: Integer;
-        J: Integer;
-        LastDictOrd: array[500] of Integer; // last ordinal decoded for this dictionary column, 0 = nothing cached
-        LocalNbRecs: Integer;
-        OptFirstIdx: Integer; // first matched index of the option dictionary columns, they are grouped at the end
-        OptLoad: array[255] of Integer;         // load buffer, copied into the slot row
-        // Option dictionary decoding : real member ordinals in a flat array per distinct enum of the table, reached
-        // by a direct index from the record loop.
-        OptOrdinals: array[64, 255] of Integer; // slot -> dense index -> real ordinal
-        OptSlot: array[500] of Integer; // matched column -> slot
-        OptSlotCount: Integer;
-        OptSlotMembers: array[64] of Integer;   // member count per slot
-        OptSlotNo: Integer;
-        OrigFlatID: array[500] of Integer;
-        OrigFlatLen: array[500] of Integer;
-        Pass: Integer;
         PkFieldsMapped: Integer;
         RecorsNbUnChecked: Integer;
-        HashAlgorithmType: Option MD5,SHA1,SHA256,SHA384,SHA512;
-        OutStream: OutStream;
-        CalulatedHash: Text;
-        LastDictValue: array[500] of Text; // its already truncated value, see the dictionary loops
-#if ONPREM
-        // Only referenced by the SQL bulk-insert path, which is ONPREM-only.
-        ExtraField: Record Field;
-        DisabledIdxCount: Integer;
-        FieldsExtraCount: Integer;
-        FieldsExtraID: array[500] of Integer; // destination fields absent from the archive, filled with BC empty value
-        IdxDisableMinRecs: Integer; // effective "Idx Disable Min. Records", 0 on the archive means use the default
-        MatchedIDs: List of [Integer];
-        CleanedErr: Text;
-#endif
+        RowFrom: Integer;
+        RowCount: Integer;
+        Row: Integer;
+        LastRow: Integer;
+        Cnt: Integer;
+        M: Integer;
+        D: Integer;
+        S: Integer;
+        InRange: Boolean;
+        NothingMappedErr: Label 'Unable to match any field of the archive in table "%1".', Comment = 'Aucun champ de l''archive n''a pu être associé dans la table "%1".';
+        PkNotMappedErr: Label 'Primary key not mapped or partialy mapped for table "%1". The primary key must be mapped to import data.', Comment = 'Clé primaire non associée ou partiellement associée pour la table "%1". La clé primaire doit être associée pour importer les données.';
+        TableNotFoundMsg: Label 'Unable to find table ID %1 : "%2".', Comment = 'Impossible de trouver la table ID %1 : "%2".';
+        RowsMismatchErr: Label 'Chunk "%1" holds %2 rows, the archive metadata announces %3.', Comment = 'Le bloc "%1" contient %2 lignes, les métadonnées de l''archive en annoncent %3.';
     begin
         // Skip retention setup tables throwing errors
-        if (ArchiveFile."Table ID" in [Database::"Retention Policy Setup", Database::"Retention Period", Database::"Retention Policy Setup Line", 3903, 9008, 8903])
-        and not (Archive."Import Use SQL Bulk") then
-            exit;
-
-        // Skip contatc business relation if disabled
-        if IgnoreContatcBusRelation and (ArchiveFile."Table ID" = Database::"Contact Business Relation") then
-            exit;
-
-        // Skip *Archive tables if disabled
-        if IgnoreArchives and ((ArchiveFile."Table Name".EndsWith(' Archive')) or (ArchiveFile."Table ID" = 1900)) then
-            exit;
-
-        // Skip *Log tables if disabled
-        if IgnoreLogsNBuffers and (ArchiveFile."Table Name".Contains(' Buffer') or ArchiveFile."Table Name".EndsWith(' Log')) then
+        if ArchiveFile."Table ID" in [Database::"Retention Policy Setup", Database::"Retention Period", Database::"Retention Policy Setup Line", 3903, 9008, 8903] then
             exit;
 
         #region Check Table
         if not TableMeta.Get(ArchiveFile."Matched Table ID") then begin
             if ArchiveFile."Chunk No." = 1 then // log only first attempt
-                PipouMgt.LogParsingFieldWarningMessage(ArchiveFile, EmptyRecID, StrSubstNo('Unable to find Table ID  %1 : "%2" ', TableMeta.Name, ArchiveFile."Table Name"));
-            // Row-level lock: re-get by PK so SQL Server takes a row lock instead of a table/range lock (BC 23 has no tristate locking)
-            LockedArchiveFile.LockTable();
-            LockedArchiveFile.Get(ArchiveFile."Archive Name", ArchiveFile."Archive ID", ArchiveFile."File Name");
-            LockedArchiveFile.Modify();
+                PipouMgt.LogParsingFieldWarningMessage(ArchiveFile, EmptyRecID, StrSubstNo(TableNotFoundMsg, ArchiveFile."Matched Table ID", ArchiveFile."Table Name"));
             exit;
         end;
         #endregion
 
-        #region Fields Def.
-        // Read fields definition
-        FieldMatchedCount := 0;
-        OptSlotCount := 0;
-        LegacyDictFlags := Archive.Version < PipouMgt.ArchiveFormatVersion();
-        Clear(OptSlotByName);
-        ArchiveFields.SetRange("Archive ID", Archive."Archive ID");
-        ArchiveFields.SetRange("Table ID", ArchiveFile."Table ID");
-        // Three passes : plain columns take the low matched indexes, FK dictionary columns the next ones, option
-        // dictionary columns the high ones, so the record loop runs flat loops with no per field test. The original
-        // (archive) index space is untouched, it still follows the archive order the row oriented path depends on.
-        for Pass := 1 to 3 do begin
-            I := 1;
-            ArchiveFields.FindSet();
-            repeat
-                if Pass = 1 then begin
-                    FieldsOriginalIDList[I] := ArchiveFields."Field ID";
-                    FieldsOriginalTypeList[I] := ArchiveFields."Field Type";
-                    // Chunk number matched between its two delimiters : an undelimited Contains also hits inside a
-                    // longer number ("2," inside "12,", ",1" inside ",12,"), which silently flags a filled column as
-                    // empty and shifts every column stream read after it.
-                    FieldsOriginalColumnEmpty[I] := StrPos(',' + ArchiveFields."Empty In Chunks List" + ',', ',' + Format(ArchiveFile."Chunk No.") + ',') > 0;
-                    FieldsOriginalMatchedIndex[I] := 0;
-                    FieldInDataCount += 1;
-                end;
-                // Dictionary : ordinals are only written in column oriented files. From version 2 on, "Use Dictionary"
-                // is what the export actually wrote. Archives built before the version was stamped only carry what the
-                // detection planned, so the export rules have to be replayed for them : a column the export dropped
-                // from the dictionary group carries plain values, and decoding those as ordinals reads a byte of text
-                // as a dictionary index.
-                FieldIsDict := ArchiveFields."Use Dictionary" and ArchiveFile."Column Storage";
-                if FieldIsDict and LegacyDictFlags then
-                    FieldIsDict := Archive."Enable Dictionaries" and not PipouMgt.IsFieldAnonymized(ArchiveFields, Archive.ClassifiedDataHandling);
-                // Option and FK dictionaries never overlap : the FK detection only ever flags Code and Text columns
-                FieldIsOptDict := FieldIsDict and (ArchiveFields."Field Type" = ArchiveFields."Field Type"::Option);
-                if FieldIsOptDict then
-                    FieldIsDict := false;
-                FieldPass := 1;
-                if FieldIsDict then
-                    FieldPass := 2;
-                if FieldIsOptDict then
-                    FieldPass := 3;
-                // Load matched field to import
-                if FieldPass = Pass then
-                    if (ArchiveFields."Matched Field ID" > 0) then
-                        if Fields.Get(ArchiveFile."Matched Table ID", ArchiveFields."Matched Field ID") then begin
-                            // Ignore system fields for AL import
-                            if Archive."Import Use SQL Bulk" or (Fields."No." < 2000000000) then
-                                // Ignore empty column for column oriented file, unless PK
-                                if (not FieldsOriginalColumnEmpty[I]) or (not ArchiveFile."Column Storage") or Fields.IsPartOfPrimaryKey then begin
-                                    FieldMatchedCount += 1;
-                                    FieldsOriginalMatchedIndex[I] := FieldMatchedCount;
-                                    FieldsMatchedID[FieldMatchedCount] := Fields."No.";
-                                    FieldsMatchedOriginalIndex[FieldMatchedCount] := I;
-                                    FieldsMatchedColumnEmpty[FieldMatchedCount] := FieldsOriginalColumnEmpty[I];
-                                    FieldsMatchedPartOfPK[FieldMatchedCount] := Fields.IsPartOfPrimaryKey;
-                                    if Fields.IsPartOfPrimaryKey then
-                                        PkFieldsMapped += 1;
-                                    FieldsMatchedTypes[FieldMatchedCount] := Fields.Type;
-                                    FieldsMatchedLen[FieldMatchedCount] := Fields.Len;
-                                    if FieldIsDict then begin
-                                        // Flagged even when the column is empty in this chunk : the decoding loop
-                                        // still has to run over it to keep the bulk column index aligned.
-                                        EnableFieldDict := true;
-                                        // An empty column carries no ordinal at all : its dictionary is never read,
-                                        // and an unused one is not even in the archive.
-                                        if not FieldsOriginalColumnEmpty[I] then begin
-                                            if not DictBaseByName.Get(ArchiveFields."Dictionary File Name", DictBase) then begin
-                                                // Once per thread per parent : the whole dictionary is read into the flat list
-                                                DictBase := ArchiveDict.LoadImportDictionary(Archive."Archive ID", ArchiveFields."Dictionary File Name", DictFlat);
-                                                DictBaseByName.Set(ArchiveFields."Dictionary File Name", DictBase);
-                                            end;
-                                            FieldsMatchedDictBase[FieldMatchedCount] := DictBase;
-                                        end;
-                                    end;
-                                    if FieldIsOptDict then begin
-                                        EnableOptDict := true;
-                                        // Flagged even when the column is empty in this chunk : the decoding loop
-                                        // still has to run over it to keep the bulk column index aligned.
-                                        if not FieldsOriginalColumnEmpty[I] then begin
-                                            // One slot per distinct dictionary : several columns typed on the same
-                                            // enum share one ordinal array, read once per table.
-                                            if not OptSlotByName.Get(ArchiveFields."Dictionary File Name", OptSlotNo) then begin
-                                                OptSlotNo := 0;
-                                                if OptSlotCount < ArrayLen(OptOrdinals, 1) then begin
-                                                    OptSlotCount += 1;
-                                                    OptSlotMembers[OptSlotCount] := ArchiveDict.LoadOptionOrdinals(Archive."Archive ID", ArchiveFields."Dictionary File Name", OptLoad);
-                                                    for J := 1 to OptSlotMembers[OptSlotCount] do
-                                                        OptOrdinals[OptSlotCount, J] := OptLoad[J];
-                                                    OptSlotNo := OptSlotCount;
-                                                    OptSlotByName.Set(ArchiveFields."Dictionary File Name", OptSlotNo);
-                                                end;
-                                            end;
-                                            OptSlot[FieldMatchedCount] := OptSlotNo;
-                                        end;
-                                    end;
-                                    if Fields."No." > 2000000000 then
-                                        DataHasSystemAuditFields := true;
-                                end;
-                        end else
-                            // Handle missing field
-                            if ArchiveFile."Chunk No." = 1 then
-                                PipouMgt.LogParsingFieldWarningMessage(ArchiveFile, EmptyRecID, StrSubstNo('Unable to match field in Table "%1" :\ Name : %2\ Caption : %3 \ID : %4 \Type : %5', TableMeta.Name, ArchiveFields."Field Name", ArchiveFields."Field Caption", ArchiveFields."Field ID", ArchiveFields."Field Type Name"));
-                I += 1;
-            until ArchiveFields.Next() = 0;
-            if Pass = 1 then
-                DictFirstIdx := FieldMatchedCount + 1; // index of the first FK dictionary encoded column
-            if Pass = 2 then
-                OptFirstIdx := FieldMatchedCount + 1; // index of the first option dictionary encoded column
+        // Rows of the imported company : none in this chunk, it is done
+        EntityRange(ArchiveFile, Table.DataPerCompany, Archive."Import Entity ID", RowFrom, RowCount);
+        if RowCount = 0 then begin
+            MarkImported(ArchiveFile);
+            exit;
         end;
 
-        // Fields matching
-        if FieldInDataCount = 0 then
-            Error('Data corrupted in %1 : Field definition empty or corrupted.', ArchiveFile."File Name");
-        if FieldMatchedCount = 0 then
-            Error('Unable to match any field from the imported data dedinition in Table "%1".', TableMeta.Name);
-        // PK is mapped
+        #region Fields
+        // Matched fields : the record buffer is opened once per chunk and reused for every record, every present
+        // matched column rewrites its value on each record, absent ones keep their initial blank.
+        RecordRef.Open(ArchiveFile."Matched Table ID", false, Archive."Import Destination Company");
+        MatchedCount := 0;
+        ArchiveFields.SetRange("Archive ID", Archive."Archive ID");
+        ArchiveFields.SetRange("Table ID", ArchiveFile."Table ID");
+        if ArchiveFields.FindSet() then
+            repeat
+                if (ArchiveFields."Matched Field ID" > 0) and not ArchiveFields.Masked and (ArchiveFields.Kind <> 0) then
+                    if Fields.Get(ArchiveFile."Matched Table ID", ArchiveFields."Matched Field ID") then
+                        // System fields are set by the platform on an AL insert
+                        if Fields."No." < 2000000000 then begin
+                            MatchedCount += 1;
+                            MSrcField[MatchedCount] := ArchiveFields."Field ID";
+                            MLen[MatchedCount] := Fields.Len;
+                            MFieldRef[MatchedCount] := RecordRef.Field(Fields."No.");
+                            MType[MatchedCount] := MFieldRef[MatchedCount].Type;
+                            MSlot[MatchedCount] := 0;
+                            if Fields.IsPartOfPrimaryKey then
+                                PkFieldsMapped += 1;
+                        end;
+            until ArchiveFields.Next() = 0;
+        if MatchedCount = 0 then
+            Error(NothingMappedErr, TableMeta.Name);
         Fields.SetRange(TableNo, ArchiveFile."Matched Table ID");
-        Fields.SetRange("No.");
         Fields.SetRange(IsPartOfPrimaryKey, true);
         if Fields.Count() <> PkFieldsMapped then
-            Error('Primary key not mapped or partialy mapped for Table "%1". Primary key must be mapped to import datas.', TableMeta.Name);
-
-        // Pre-cache hot path values
-        LocalNbRecs := ArchiveFile."Number Of Recs";
-        LocalUserSecId := UserSecurityId();
-        for I := 1 to FieldInDataCount do
-            if FieldsOriginalMatchedIndex[I] > 0 then begin
-                OrigFlatType[I] := FieldsMatchedTypes[FieldsOriginalMatchedIndex[I]];
-                OrigFlatLen[I] := FieldsMatchedLen[FieldsOriginalMatchedIndex[I]];
-                OrigFlatID[I] := FieldsMatchedID[FieldsOriginalMatchedIndex[I]];
-            end;
+            Error(PkNotMappedErr, TableMeta.Name);
         #endregion
 
         #region Truncate
-        // Clear tables data
+        // Tenant media is shared by every company of the tenant : never emptied, existing payloads are kept
+        IsMediaTable := ArchiveFile."Matched Table ID" in [Database::"Tenant Media", Database::"Tenant Media Set"];
+        // Users and their rights : merged row by row into the existing ones (WriteUserRow)
+        IsUserTable := ArchiveFile."Matched Table ID" in [Database::User, Database::"User Property", Database::"User Personalization", Database::"Access Control", Database::"Tenant Permission Set", Database::"Tenant Permission"];
+        if IsUserTable then begin
+            UserDestCompany := Archive."Import Destination Company";
+            UserSrcCompany := '';
+            if ArchEntity.Get(Archive."Archive ID", Archive."Import Entity ID") then
+                UserSrcCompany := ArchEntity."Company Name";
+        end;
         ArchiveTable.LockTable();
         ArchiveTable.Get(Archive."Archive ID", ArchiveFile."Table ID");
-        if Archive.DeleteData and not ArchiveTable."PreImport Truncated" then begin
-            RecordRef.Open(ArchiveFile."Matched Table ID", false, Archive."Import Destination Company");
-
-            // Update thread status
-            Thread."Current Table" := Table."Table Name";
+        // Same for every system table (users, access control...) : emptying them would lock everyone out, the running session included
+        if Archive.DeleteData and not ArchiveTable."PreImport Truncated" and (ArchiveFile."Matched Table ID" < 2000000000) then begin
+            Thread."Current Table" := CopyStr(Table."Table Name", 1, MaxStrLen(Thread."Current Table"));
             Thread."Current File" := ArchiveFile."File Name";
             Thread."Current File Progress %" := 0;
             Thread."Total Rec. Proceed" := TotalProceedRec;
+            Thread."Weight Proceed" := TotalProceedWeight;
+            Thread."Cost Proceed" := TotalProceedCost;
             Thread.Status := Thread.Status::"Truncating Table";
             Thread.Modify();
             Commit();
-
             if not TryClearTableContent(RecordRef) then begin
                 PipouMgt.LogClearTableErrorMessage(ArchiveFile, GetLastErrorText());
                 ClearLastError();
                 exit;
-            end else begin
-                ArchiveTable.Get(Archive."Archive ID", ArchiveFile."Table ID");
-                if not ArchiveTable."PreImport Truncated" then begin // in case two thread were truncating at same time
-                    ArchiveTable."PreImport Truncated" := true;
-                    ArchiveTable.Modify();
-                end;
-                Commit();
             end;
-            Clear(RecordRef);
+            ArchiveTable.Get(Archive."Archive ID", ArchiveFile."Table ID");
+            if not ArchiveTable."PreImport Truncated" then begin // in case two thread were truncating at same time
+                ArchiveTable."PreImport Truncated" := true;
+                ArchiveTable.Modify();
+            end;
         end;
+        Commit();
         #endregion
 
-        #region Decompress
-        // Decompress data
-
-        // Update thread status
-        Thread."Current Table" := Table."Table Name";
+        #region Decode setup
+        Thread."Current Table" := CopyStr(Table."Table Name", 1, MaxStrLen(Thread."Current Table"));
         Thread."Current File" := ArchiveFile."File Name";
         Thread."Current File Progress %" := 0;
         Thread."Total Rec. Proceed" := TotalProceedRec;
+        Thread."Weight Proceed" := TotalProceedWeight;
+        Thread."Cost Proceed" := TotalProceedCost;
         Thread.Status := Thread.Status::"Decompressing - Decoding";
         Thread.Modify();
         Commit();
 
-        ArchiveFile.CalcFields(Data);
-
-        if ArchiveFile."Column Storage" then begin
-            // COLUMN ORIENTED
-            // Extract columns data from the file separatly
-            ColStoreMgt.OpenColStore(ArchiveFile);
-            ColStoreMgt.GetColumnInStr(1, DataInStream); // for first EOS loop check
-        end else begin
-            // ROW ORIENTED (with record separator, field written in same order than metadata)
-            ArchiveFile.Data.CreateInStream(CompressedInstr);
-            TempBlob.CreateOutStream(OutStream);
-            AdvCompress.Decompress(CompressedInstr, OutStream, ArchiveFile."Compression Mode");
-            TempBlob.CreateInStream(DataInStream);
-            if DataInStream.Length < 1 then
-                Error('File "%1" : Data corrupted, decompression failed or empty file. Stream length : %2', ArchiveFile."File Name", DataInStream.Length);
-
-            // Decompression Signature integrity check
-            if ArchiveFile."Uncompressed MD5 Hash" <> '' then begin
-                CalulatedHash := Hash.GenerateHash(DataInStream, HashAlgorithmType::MD5);
-                if ArchiveFile."Uncompressed MD5 Hash" <> CalulatedHash then
-                    Error('File "%1" decompression integrity verification failed.\Original data signature hash : %2\Decompressed data signature hash : %3', ArchiveFile."File Name", ArchiveFile."Uncompressed MD5 Hash", CalulatedHash);
-                DataInStream.ResetPosition();
-            end;
-        end;
-        Clear(CompressedInstr); // free ram from original compressed stream
-        #endregion
-
-        // Prepare columns streams
-        if ArchiveFile."Column Storage" then
-            for I := 1 to FieldMatchedCount do
-                if not FieldsMatchedColumnEmpty[I] then
-                    if not ColStoreMgt.GetOriginalfieldIDColumnInStr(FieldsOriginalIDList[FieldsMatchedOriginalIndex[I]], MatchedDataColInStream[I]) then
-                        FieldsMatchedColumnEmpty[I] := true; // column not found
-
-        #region SQL schema
-#if ONPREM
-        // Prepare SQL Bulk
-        if (Archive."Import Use SQL Bulk") then begin
-            // Only use sql bulk with bin format
-            UseSQL := true;
-            // Empty BLOB payload : always a zero-length byte array, and GetType() is a reflection lookup by string.
-            // Build it once here instead of per BLOB field per record.
-            GlobEmptyBlobBytes := GlobEmptyBlobBytes.CreateInstance(GlobDotNetType.GetType('System.Byte'), 0);
-            SQLOpen(ArchiveFile."Matched Table ID", Archive."Import Destination Company");
-            RecordRef.Open(ArchiveFile."Matched Table ID", false, Archive."Import Destination Company");
-            // BC SQL columns are NOT NULL and have no DEFAULT constraint : every column left out of the bulk
-            // insert would be sent as NULL. So map all matched fields, empty ones get the BC empty value.
-            for I := 1 to FieldMatchedCount do begin
-                SQLAddBulkColumn(RecordRef.Field(FieldsMatchedID[I]), FieldsMatchedPartOfPK[I]);
-                MatchedIDs.Add(FieldsMatchedID[I]);
-            end;
-
-            // Same reason : destination fields that do not exist in the archive at all
-            FieldsExtraCount := 0;
-            ExtraField.SetRange(TableNo, ArchiveFile."Matched Table ID");
-            ExtraField.SetRange(Class, ExtraField.Class::Normal);
-            ExtraField.SetFilter("No.", '<%1', 2000000000); // system fields are handled by the audit columns
-            ExtraField.SetFilter(ObsoleteState, '<>%1', ExtraField.ObsoleteState::Removed); // removed fields have no SQL column
-            if ExtraField.FindSet() then
-                repeat
-                    // TableFilter has no SQL type mapping in SQLAddBulkColumn (BC runtime dll type), map it there if such a field ever fails
-                    if not MatchedIDs.Contains(ExtraField."No.")
-                    and (ExtraField.Type <> ExtraField.Type::TableFilter) then begin
-                        FieldsExtraCount += 1;
-                        FieldsExtraID[FieldsExtraCount] := ExtraField."No.";
-                        ExtraFieldRefType[FieldsExtraCount] := RecordRef.Field(ExtraField."No.").Type; // cached for the hot row loop
-                        SQLAddBulkColumn(RecordRef.Field(ExtraField."No."), false);
-                    end;
-                until ExtraField.Next() = 0;
-
-            // Also Add audit fields
-            if not DataHasSystemAuditFields then
-                SQLAddBulkColumnAudits();
-
-            // Columns that hold the BC empty value for the whole chunk : matched columns absent from the archive
-            // data, and destination fields absent from the archive altogether. Letting the DataTable pre-fill them
-            // in NewRow() means the record loop only has to advance the column index.
-            // Column indexes are zero based and follow the AddColumn order : matched fields first, then extra fields.
-            for I := 1 to FieldMatchedCount do
-                if FieldsMatchedColumnEmpty[I] then
-                    SQLBulkmporterHelper.SetColumnEmptyDefault(I - 1, SQLColumnTypeName(RecordRef.Field(FieldsMatchedID[I]).Type));
-            for I := 1 to FieldsExtraCount do
-                SQLBulkmporterHelper.SetColumnEmptyDefault(FieldMatchedCount + I - 1, SQLColumnTypeName(ExtraFieldRefType[I]));
-            // SQLOpen opened a row before any column existed : replace it so the first record gets the defaults too.
-            // DefaultValue is applied when the DataRow is created, never retroactively.
-            SQLBulkmporterHelper.BeginRow();
-            RowOpened := true;
-
-            // Drop the secondary indexes for the whole table import : maintaining and logging them row by row is
-            // the bulk of the insert cost. Rebuilt once the last chunk of this table is imported (see Commit region).
-            // Only above the configured record count : a rebuild is a full sorted build per index, so on a small
-            // table it costs more than the row-by-row maintenance it saves.
-            // Same lock + re-Get pattern as the truncate above, so concurrent threads on one table disable only once.
-            // 0 = not set (archives created before this option existed) : fall back to the default threshold.
-            IdxDisableMinRecs := Archive."Idx Disable Min. Records";
-            if IdxDisableMinRecs = 0 then
-                IdxDisableMinRecs := 10000; // default threshold, same as the field InitValue
-            if (IdxDisableMinRecs > 0) and (Table."No. of Records" >= IdxDisableMinRecs) then begin
-                ArchiveTable.LockTable();
-                ArchiveTable.Get(Archive."Archive ID", ArchiveFile."Table ID");
-                if not ArchiveTable."Indexes Disabled" then begin
-                    // Keep the counts : 0 means the table had no index eligible for disabling, which is the
-                    // difference between "the optimization did not run" and "it ran and found nothing to do".
-                    DisabledIdxCount := SQLBulkmporterHelper.DisableSecondaryIndexes(GetSqlConnectionString(), BaseTableSQLName);
-                    DisabledIdxCount += SQLBulkmporterHelper.DisableSecondaryIndexes(GetSqlConnectionString(), ExtTableSQLName);
-                    ArchiveTable.Get(Archive."Archive ID", ArchiveFile."Table ID");
-                    if not ArchiveTable."Indexes Disabled" then begin
-                        ArchiveTable."Indexes Disabled" := true;
-                        ArchiveTable."Disabled Indexes Count" := DisabledIdxCount;
-                        ArchiveTable.Modify();
-                    end;
-                    Commit();
+        ColStoreMgt.OpenColStore(ArchiveFile);
+        ChunkRows := ColStoreMgt.RowCount();
+        if ChunkRows <> ArchiveFile."Number Of Recs" then
+            Error(RowsMismatchErr, ArchiveFile."File Name", ChunkRows, ArchiveFile."Number Of Recs");
+        SlotCount := 0;
+        Clear(ChunkTexts);
+        Clear(ChunkInts);
+        Clear(ChunkCodes);
+        for M := 1 to MatchedCount do
+            MSlot[M] := EnsureSlot(Archive, ArchiveFile, MSrcField[M]);
+        for D := 1 to SlotCount do
+            SlotMatched[D] := 0;
+        for M := 1 to MatchedCount do
+            if MSlot[M] <> 0 then
+                SlotMatched[MSlot[M]] := M;
+        // One action per matched field (archive kind x destination type, see InsertBatch) and the offset of its slot's
+        // values in the batch arrays : the row loop runs a single case per cell
+        for M := 1 to MatchedCount do begin
+            MAct[M] := 0;
+            S := MSlot[M];
+            if S <> 0 then begin
+                MBase[M] := (S - 1) * 256;
+                case SlotKind[S] of
+                    1:
+                        MAct[M] := 6;
+                    2, 3:
+                        case MType[M] of
+                            FieldType::Option:
+                                MAct[M] := 3;
+                            FieldType::Integer:
+                                MAct[M] := 2;
+                            FieldType::Duration:
+                                MAct[M] := 11;
+                            FieldType::Decimal:
+                                MAct[M] := 12;
+                            else
+                                MAct[M] := 10;
+                        end;
+                    4:
+                        MAct[M] := 4;
+                    5:
+                        MAct[M] := 5;
+                    6:
+                        MAct[M] := 9;
+                    7:
+                        MAct[M] := 7;
+                    8:
+                        MAct[M] := 8;
+                    9:
+                        case MType[M] of
+                            FieldType::DateFormula:
+                                MAct[M] := 13;
+                            FieldType::TableFilter:
+                                MAct[M] := 14;
+                            else
+                                MAct[M] := 1;
+                        end;
+                    10: // blob, ref : read from the column straight into the field, row by row
+                        if SlotCodec[S] = 1 then
+                            MAct[M] := 15;
+                    11:
+                        if SlotCodec[S] = 1 then
+                            MAct[M] := 16;
                 end;
             end;
-        end else
-            // Just open recref for AL
-            RecordRef.Open(ArchiveFile."Matched Table ID", false, Archive."Import Destination Company");
-#else
-        // Just open recref for AL
-        RecordRef.Open(ArchiveFile."Matched Table ID", false, Archive."Import Destination Company");
-#endif
-        #endregion
-
-        // FieldRefs and their Type are constant per column : cache both once here instead of one FieldRef interop
-        // lookup per field per record. The record buffer is opened once per chunk and reused for every record : no
-        // Clear + Open between records. Safe because every non-empty matched column rewrites its value on each
-        // record (empty and unmatched columns stay at their initial blank for the whole chunk), and Insert(false)
-        // makes the platform assign a fresh SystemId on every insert.
-        for I := 1 to FieldMatchedCount do begin
-            MatchedFieldRef[I] := RecordRef.Field(FieldsMatchedID[I]);
-            MatchedFieldRefType[I] := MatchedFieldRef[I].Type;
         end;
-        for I := 1 to FieldInDataCount do
-            if FieldsOriginalMatchedIndex[I] > 0 then begin
-                OrigFlatFieldRef[I] := MatchedFieldRef[FieldsOriginalMatchedIndex[I]];
-                OrigFlatFieldRefType[I] := MatchedFieldRefType[FieldsOriginalMatchedIndex[I]];
-            end;
+        #endregion
 
         #region Parse Records
-        Thread.Status := Thread.Status::"Importing Data";
-        Thread.Modify();
-        Commit();
-        case UseSQL of
-#if ONPREM
-            true:
-
-                if ArchiveFile."Column Storage" then
-            #region SQL-ColStore
-                    // Column oriented
-                    while (RecorsNbUnChecked + FileRecordPosition < LocalNbRecs) do begin
-                        for I := 1 to DictFirstIdx - 1 do begin
-                            // Ignore empty column : not exported
-                            if not FieldsMatchedColumnEmpty[I] then
-                                case FieldsMatchedTypes[I] of
-                                    "TOO Fields Types"::BLOB:
-                                        AddBulkBlobValueFromBin(MatchedDataColInStream[I], RowColumns);
-                                    "TOO Fields Types"::Media:
-                                        AddBulkMediaValueFromBin(MatchedDataColInStream[I], RowColumns);
-                                    "TOO Fields Types"::MediaSet:
-                                        SQLAddBulkMediaSetValueFromBin(MatchedDataColInStream[I], RowColumns);
-
-                                    "TOO Fields Types"::Text,
-                                    "TOO Fields Types"::Code:
-                                        begin
-                                            MatchedDataColInStream[I].Read(EvalDataText);
-                                            SQLBulkmporterHelper.AddRowValue(CopyStr(EvalDataText, 1, FieldsMatchedLen[I]), RowColumns);
-                                        end;
-
-                                    "TOO Fields Types"::DateFormula:
-                                        begin
-                                            MatchedDataColInStream[I].Read(EvalDataText);
-                                            if not EvalDataText.StartsWith('<') then
-                                                Evaluate(EvalDateFormula, '<' + EvalDataText + '>')
-                                            else
-                                                Evaluate(EvalDateFormula, EvalDataText);
-                                            VariantVal := EvalDateFormula;
-                                            SQLBulkmporterHelper.AddRowValue(VariantVal, RowColumns);
-                                        end;
-
-                                    "TOO Fields Types"::RecordID:
-                                        begin
-                                            MatchedDataColInStream[I].Read(EvalDataText);
-                                            if EvalDataText = '' then
-                                                EvalRecID := EmptyRecID
-                                            else
-                                                if not Evaluate(EvalRecID, EvalDataText.Replace('{', '').Replace('}', '')) then
-                                                    EvalRecID := EmptyRecID; // Invalid Table or PK, cant parse RecordID
-                                                                             // Convert then write RecordID to SQL binary format
-                                            SQLAddBulkRecIDValueToSQLBin(EvalRecID);
-                                        end;
-
-                                    "TOO Fields Types"::Duration:
-                                        begin
-                                            MatchedDataColInStream[I].Read(EvalBigInt);
-                                            SQLBulkmporterHelper.AddRowValue(EvalBigInt, RowColumns);
-                                        end;
-
-                                    "TOO Fields Types"::Boolean:
-                                        begin
-                                            MatchedDataColInStream[I].Read(EvalByte);
-                                            if (EvalByte = 1) then
-                                                SQLBulkmporterHelper.AddRowValue(true, RowColumns)
-                                            else
-                                                SQLBulkmporterHelper.AddRowValue(false, RowColumns);
-                                        end;
-
-                                    "TOO Fields Types"::Date:
-                                        begin
-                                            MatchedDataColInStream[I].Read(EvalDate);
-                                            if EvalDate = 0D then
-                                                SQLBulkmporterHelper.AddRowValueALDate(0, 0, 0, RowColumns)
-                                            else
-                                                // EvalDate = ClosingDate(EvalDate) only for closing dates → flag stored as 23:59:59 in SQL
-                                                SQLBulkmporterHelper.AddRowValueALDate(Date2DMY(EvalDate, 3), Date2DMY(EvalDate, 2), Date2DMY(EvalDate, 1), RowColumns, EvalDate = ClosingDate(EvalDate));
-                                        end;
-
-                                    "TOO Fields Types"::Time:
-                                        begin
-                                            MatchedDataColInStream[I].Read(EvalTime);
-                                            if EvalTime = 0T then
-                                                SQLBulkmporterHelper.AddRowValueALTime(0DT, RowColumns)
-                                            else
-                                                SQLBulkmporterHelper.AddRowValueALTime(CreateDateTime(DMY2Date(1, 1, 1753), EvalTime), RowColumns);
-                                        end;
-
-                                    "TOO Fields Types"::DateTime:
-                                        begin
-                                            MatchedDataColInStream[I].Read(EvalDateTime);
-                                            SQLBulkmporterHelper.AddRowValue(EvalDateTime, RowColumns);
-                                        end;
-
-                                    "TOO Fields Types"::GUID:
-                                        begin
-                                            MatchedDataColInStream[I].Read(EvalGuid);
-                                            SQLBulkmporterHelper.AddRowValue(EvalGuid, RowColumns);
-                                        end;
-
-                                    "TOO Fields Types"::Decimal:
-                                        begin
-                                            MatchedDataColInStream[I].Read(EvalDec);
-                                            SQLBulkmporterHelper.AddRowValue(EvalDec, RowColumns);
-                                        end;
-
-                                    "TOO Fields Types"::Option,
-                                    "TOO Fields Types"::Integer:
-                                        begin
-                                            MatchedDataColInStream[I].Read(EvalInt);
-                                            SQLBulkmporterHelper.AddRowValue(EvalInt, RowColumns);
-                                        end;
-
-                                    "TOO Fields Types"::BigInteger:
-                                        begin
-                                            MatchedDataColInStream[I].Read(EvalBigInt);
-                                            SQLBulkmporterHelper.AddRowValue(EvalBigInt, RowColumns);
-                                        end;
-                                    else
-                                        Error('Unsupported field type %1', FieldsMatchedTypes[I])
-                                end;
-                            // Column empty for the whole chunk : pre-filled by the DataTable default
-                            // only the column index has to advance.
-                            RowColumns += 1;
-                        end;
-
-            #region FK dict (SQL-ColStore)
-                        // Same decoding as the AL column store path. The bulk column order follows this same array
-                        // order (SQLAddBulkColumn loop), so splitting the loop keeps RowColumns aligned.
-                        if EnableFieldDict then
-                            for I := DictFirstIdx to OptFirstIdx - 1 do begin
-                                if not FieldsMatchedColumnEmpty[I] then begin
-                                    MatchedDataColInStream[I].Read(EvalByte);
-                                    case EvalByte of
-                                        0:
-                                            SQLBulkmporterHelper.AddRowValue('', RowColumns);
-                                        255: // sentinel
-                                            begin
-                                                MatchedDataColInStream[I].Read(EvalDataText); // dangling FK : literal written inline
-                                                SQLBulkmporterHelper.AddRowValue(copystr(EvalDataText, 1, FieldsMatchedLen[I]), RowColumns);
-                                            end;
-                                        else begin
-                                            if EvalByte <> LastDictOrd[I] then begin
-                                                // Last value cache : a FK column repeats the same parent over consecutive rows,
-                                                LastDictOrd[I] := EvalByte;
-                                                LastDictValue[I] := copystr(DictFlat.Get(FieldsMatchedDictBase[I] + EvalByte), 1, FieldsMatchedLen[I]);
-                                            end;
-                                            SQLBulkmporterHelper.AddRowValue(LastDictValue[I], RowColumns);
-                                        end;
-                                    end;
-                                end;
-                                RowColumns += 1;
-                            end;
-            #endregion
-
-            #region Option dict (SQL-ColStore)
-                        // Dense byte back to the real member ordinal : a direct index into the ordinal array, no
-                        // search at all on this side. Same bulk column alignment rule as the FK loop above.
-                        if EnableOptDict then
-                            for I := OptFirstIdx to FieldMatchedCount do begin
-                                if not FieldsMatchedColumnEmpty[I] then begin
-                                    MatchedDataColInStream[I].Read(EvalByte);
-                                    if EvalByte = 255 then
-                                        MatchedDataColInStream[I].Read(EvalInt) // not a declared member : real ordinal written inline
-                                    else
-                                        EvalInt := OptOrdinals[OptSlot[I], EvalByte + 1];
-                                    SQLBulkmporterHelper.AddRowValue(EvalInt, RowColumns);
-                                end;
-                                RowColumns += 1;
-                            end;
-            #endregion
-
-                        // Add not exported field (none PK)
-                        // Fields absent from the archive : always empty, pre-filled by the DataTable defaults
-                        // (SQLSetEmptyColumnDefaults). Only the column index has to advance.
-                        RowColumns += FieldsExtraCount;
-
-                        // Audit field
-                        if not DataHasSystemAuditFields then begin
-                            SQLBulkmporterHelper.AddRowValue(CurrentDateTime, RowColumns); // CreatedAt
-                            SQLBulkmporterHelper.AddRowValue(LocalUserSecId, RowColumns + 1); // CreatedBy
-                            SQLBulkmporterHelper.AddRowValue(CurrentDateTime, RowColumns + 2); // ModifiedAt
-                            SQLBulkmporterHelper.AddRowValue(LocalUserSecId, RowColumns + 3); // ModifiedBy
-                        end;
-
-                        // Close Row
-                        if (RowColumns <> NoColumns) then
-                            Error(ErrColMisMatch);
-                        SQLBulkmporterHelper.EndRow();
-
-                        // Prepare next row if any
-                        SQLBulkmporterHelper.BeginRow();
-                        RowColumns := 0;
-
-                        RecorsNbUnChecked += 1;
-                        if RecorsNbUnChecked >= 500 then
-                            UpdateImportProgress(RecorsNbUnChecked, FileRecordPosition, Table, ArchiveFile, Thread);
-                    end
-            #endregion
-                else
-            #region SQL-Row
-                    // Row oriented
-                    while (not DataInStream.EOS and (RecorsNbUnChecked + FileRecordPosition < LocalNbRecs)) do begin
-                        for I := 1 to FieldInDataCount do
-                            if (FieldsOriginalMatchedIndex[I] = 0) or (FieldsOriginalColumnEmpty[I]) then begin
-                                // Skip/Read instream byte without handling the value (when no mapping available for import)
-                                case FieldsOriginalTypeList[I] of
-                                    "TOO Fields Types"::BLOB:
-                                        begin
-                                            DataInStream.Read(EvalInt);
-                                            DataInStream.Position := Min(DataInStream.Position + EvalInt, DataInStream.Length); // skip blob content
-                                        end;
-                                    "TOO Fields Types"::Media:
-                                        begin
-                                            // Length, Guid, Mime Type, Width, Height, Desciption, Content
-                                            DataInStream.Read(EvalInt);
-                                            if EvalInt > 0 then begin
-                                                DataInStream.Position := DataInStream.Position + 16; // media guid
-                                                DataInStream.Read(EvalDataText); // Mime Type
-                                                DataInStream.Position := DataInStream.Position + 8; // Width, Height 2 x Integer (2x4=8)
-                                                DataInStream.Read(EvalDataText);
-                                                DataInStream.Position := Min(DataInStream.Position + EvalInt, DataInStream.Length); // skip blob content
-                                            end;
-                                        end;
-                                    "TOO Fields Types"::MediaSet:
-                                        begin
-                                            // Media count, MediaSet ID, (Media Index, Length, Guid, Mime Type, Width, Height, Desciption, Content)[n]
-                                            DataInStream.Read(GenericMediaCount);
-                                            if GenericMediaCount > 0 then begin
-                                                DataInStream.Position := DataInStream.Position + 16; // mediaset guid
-                                                for GenericMediaI := 1 to GenericMediaCount do begin
-                                                    DataInStream.Position := DataInStream.Position + 24; // media index (4) + length (4) + guid (16) = 24
-                                                    DataInStream.Read(EvalDataText); // Mime Type
-                                                    DataInStream.Position := DataInStream.Position + 8; // Width, Height : 2 x Integer (2x4=8)
-                                                    DataInStream.Read(EvalDataText); // description
-                                                    DataInStream.Position := Min(DataInStream.Position + EvalInt, DataInStream.Length); // skip blob content
-                                                end;
-                                            end;
-                                        end;
-                                    "TOO Fields Types"::Text,
-                                    "TOO Fields Types"::Code,
-                                    "TOO Fields Types"::DateFormula,
-                                    "TOO Fields Types"::RecordID:
-                                        DataInStream.Read(EvalDataText);
-                                    // Fixed lengths skip :
-                                    "TOO Fields Types"::Duration:
-                                        DataInStream.Position := Min(DataInStream.Position + 8, DataInStream.Length);
-                                    "TOO Fields Types"::Date:
-                                        DataInStream.Position := Min(DataInStream.Position + 4, DataInStream.Length);
-                                    "TOO Fields Types"::Time:
-                                        DataInStream.Position := Min(DataInStream.Position + 4, DataInStream.Length);
-                                    "TOO Fields Types"::DateTime:
-                                        DataInStream.Position := Min(DataInStream.Position + 8, DataInStream.Length);
-                                    "TOO Fields Types"::Boolean:
-                                        DataInStream.Position := Min(DataInStream.Position + 1, DataInStream.Length);
-                                    "TOO Fields Types"::GUID:
-                                        DataInStream.Position := Min(DataInStream.Position + 16, DataInStream.Length);
-                                    "TOO Fields Types"::Decimal:
-                                        DataInStream.Position := Min(DataInStream.Position + 12, DataInStream.Length);
-                                    "TOO Fields Types"::Option,
-                                    "TOO Fields Types"::Integer:
-                                        DataInStream.Position := Min(DataInStream.Position + 4, DataInStream.Length);
-                                    "TOO Fields Types"::BigInteger:
-                                        DataInStream.Position := Min(DataInStream.Position + 8, DataInStream.Length);
-                                    // Unknown ???
-                                    else
-                                        DataInStream.Read(EvalDataText);
-                                end;
-
-                                if FieldsOriginalColumnEmpty[I] then
-                                    // Column empty for the whole chunk : pre-filled by the DataTable default
-                                    // (SQLSetEmptyColumnDefaults), only the column index has to advance.
-                                    RowColumns += 1;
-                            end else begin
-                                case OrigFlatType[I] of
-                                    "TOO Fields Types"::BLOB:
-                                        AddBulkBlobValueFromBin(DataInStream, RowColumns);
-                                    "TOO Fields Types"::Media:
-                                        AddBulkMediaValueFromBin(DataInStream, RowColumns);
-                                    "TOO Fields Types"::MediaSet:
-                                        SQLAddBulkMediaSetValueFromBin(DataInStream, RowColumns);
-
-                                    "TOO Fields Types"::Text,
-                                    "TOO Fields Types"::Code:
-                                        begin
-                                            DataInStream.Read(EvalDataText);
-                                            SQLBulkmporterHelper.AddRowValue(CopyStr(EvalDataText, 1, OrigFlatLen[I]), RowColumns);
-                                        end;
-
-                                    "TOO Fields Types"::DateFormula:
-                                        begin
-                                            DataInStream.Read(EvalDataText);
-                                            if not EvalDataText.StartsWith('<') then
-                                                Evaluate(EvalDateFormula, '<' + EvalDataText + '>')
-                                            else
-                                                Evaluate(EvalDateFormula, EvalDataText);
-                                            VariantVal := EvalDateFormula;
-                                            SQLBulkmporterHelper.AddRowValue(VariantVal, RowColumns);
-                                        end;
-
-                                    "TOO Fields Types"::RecordID:
-                                        begin
-                                            DataInStream.Read(EvalDataText);
-                                            if EvalDataText = '' then
-                                                EvalRecID := EmptyRecID
-                                            else
-                                                if not Evaluate(EvalRecID, EvalDataText.Replace('{', '').Replace('}', '')) then
-                                                    EvalRecID := EmptyRecID; // Invalid Table or PK, cant parse RecordID
-                                                                             // Convert then write RecordID to SQL binary format
-                                            SQLAddBulkRecIDValueToSQLBin(EvalRecID);
-                                        end;
-
-                                    "TOO Fields Types"::Duration:
-                                        begin
-                                            DataInStream.Read(EvalBigInt);
-                                            SQLBulkmporterHelper.AddRowValue(EvalBigInt, RowColumns);
-                                        end;
-
-                                    "TOO Fields Types"::Boolean:
-                                        begin
-                                            DataInStream.Read(EvalByte);
-                                            if (EvalByte = 1) then
-                                                SQLBulkmporterHelper.AddRowValue(true, RowColumns)
-                                            else
-                                                SQLBulkmporterHelper.AddRowValue(false, RowColumns);
-                                        end;
-
-                                    "TOO Fields Types"::Date:
-                                        begin
-                                            DataInStream.Read(EvalDate);
-                                            if EvalDate = 0D then
-                                                SQLBulkmporterHelper.AddRowValueALDate(0, 0, 0, RowColumns)
-                                            else
-                                                // EvalDate = ClosingDate(EvalDate) only for closing dates → flag stored as 23:59:59 in SQL
-                                                SQLBulkmporterHelper.AddRowValueALDate(Date2DMY(EvalDate, 3), Date2DMY(EvalDate, 2), Date2DMY(EvalDate, 1), RowColumns, EvalDate = ClosingDate(EvalDate));
-                                        end;
-
-                                    "TOO Fields Types"::Time:
-                                        begin
-                                            DataInStream.Read(EvalTime);
-                                            if EvalTime = 0T then
-                                                SQLBulkmporterHelper.AddRowValueALTime(0DT, RowColumns)
-                                            else
-                                                SQLBulkmporterHelper.AddRowValueALTime(CreateDateTime(DMY2Date(1, 1, 1753), EvalTime), RowColumns);
-                                        end;
-
-                                    "TOO Fields Types"::DateTime:
-                                        begin
-                                            DataInStream.Read(EvalDateTime);
-                                            SQLBulkmporterHelper.AddRowValue(EvalDateTime, RowColumns);
-                                        end;
-
-                                    "TOO Fields Types"::GUID:
-                                        begin
-                                            DataInStream.Read(EvalGuid);
-                                            SQLBulkmporterHelper.AddRowValue(EvalGuid, RowColumns);
-                                        end;
-
-                                    "TOO Fields Types"::Decimal:
-                                        begin
-                                            DataInStream.Read(EvalDec);
-                                            SQLBulkmporterHelper.AddRowValue(EvalDec, RowColumns);
-                                        end;
-
-                                    "TOO Fields Types"::Option,
-                                    "TOO Fields Types"::Integer:
-                                        begin
-                                            DataInStream.Read(EvalInt);
-                                            SQLBulkmporterHelper.AddRowValue(EvalInt, RowColumns);
-                                        end;
-
-                                    "TOO Fields Types"::BigInteger:
-                                        begin
-                                            DataInStream.Read(EvalBigInt);
-                                            SQLBulkmporterHelper.AddRowValue(EvalBigInt, RowColumns);
-                                        end;
-                                    else
-                                        Error('Unsupported field type %1', OrigFlatType[I])
-                                end;
-                                RowColumns += 1; // was the trailing statement of SQLAddBulkValueFromBin : advances the SQL bulk column index
-                            end;
-
-                        // Add not exported field (none PK)
-                        // Fields absent from the archive : always empty, pre-filled by the DataTable defaults
-                        // (SQLSetEmptyColumnDefaults). Only the column index has to advance.
-                        RowColumns += FieldsExtraCount;
-
-                        // Audit field
-                        if not DataHasSystemAuditFields then begin
-                            SQLBulkmporterHelper.AddRowValue(CurrentDateTime, RowColumns); // CreatedAt
-                            SQLBulkmporterHelper.AddRowValue(LocalUserSecId, RowColumns + 1); // CreatedBy
-                            SQLBulkmporterHelper.AddRowValue(CurrentDateTime, RowColumns + 2); // ModifiedAt
-                            SQLBulkmporterHelper.AddRowValue(LocalUserSecId, RowColumns + 3); // ModifiedBy
-                        end;
-
-                        // Close Row
-                        if (RowColumns <> NoColumns) then
-                            Error(ErrColMisMatch);
-                        SQLBulkmporterHelper.EndRow();
-
-                        // Prepare next row if any
-                        SQLBulkmporterHelper.BeginRow();
-                        RowColumns := 0;
-
-                        RecorsNbUnChecked += 1;
-                        if RecorsNbUnChecked >= 500 then
-                            UpdateImportProgress(RecorsNbUnChecked, FileRecordPosition, Table, ArchiveFile, Thread);
-                    end;
-            #endregion
-#endif
-            false:
-                if ArchiveFile."Column Storage" then
-                    #region AL-ColStore
-                    // Column oriented
-                    while (RecorsNbUnChecked + FileRecordPosition < LocalNbRecs) do begin
-                        for I := 1 to DictFirstIdx - 1 do
-                            if not FieldsMatchedColumnEmpty[I] then
-                                case MatchedFieldRefType[I] of
-                                    FieldType::Blob:
-                                        BlobMgt.ImportBlobBinData(MatchedFieldRef[I], MatchedDataColInStream[I]);
-
-                                    FieldType::Media:
-                                        begin
-                                            BlobMgt.ImportMediaBinary(EvalGuid, MatchedDataColInStream[I]);
-                                            MatchedFieldRef[I].Value := EvalGuid;
-                                        end;
-
-                                    FieldType::MediaSet:
-                                        begin
-                                            BlobMgt.ImportMediaSetBinary(EvalGuid, MatchedDataColInStream[I]);
-                                            MatchedFieldRef[I].Value := EvalGuid;
-                                        end;
-
-                                    FieldType::Text,
-                                    FieldType::Code:
-                                        begin
-                                            MatchedDataColInStream[I].Read(TextData);
-                                            MatchedFieldRef[I].Value := CopyStr(TextData, 1, FieldsMatchedLen[I]); // cached Field.Len, avoids the FieldRef.Length interop read
-                                        end;
-
-                                    FieldType::DateFormula:
-                                        begin
-                                            MatchedDataColInStream[I].Read(TextData);
-                                            if not TextData.StartsWith('<') then
-                                                Evaluate(EvalDateFormula, '<' + TextData + '>')
-                                            else
-                                                Evaluate(EvalDateFormula, TextData);
-                                            MatchedFieldRef[I].Value := EvalDateFormula;
-                                        end;
-
-                                    FieldType::RecordId:
-                                        begin
-                                            MatchedDataColInStream[I].Read(TextData);
-                                            Evaluate(EvalRecID, TextData.Replace('{', '').Replace('}', ''));
-                                            MatchedFieldRef[I].Value := EvalRecID;
-                                        end;
-
-                                    FieldType::Duration:
-                                        begin
-                                            MatchedDataColInStream[I].Read(EvalDuration);
-                                            MatchedFieldRef[I].Value := EvalDuration;
-                                        end;
-
-                                    FieldType::Boolean:
-                                        begin
-                                            MatchedDataColInStream[I].Read(EvalByte);
-                                            // Unconditional write : the record buffer is reused across records
-                                            MatchedFieldRef[I].Value := EvalByte = 1;
-                                        end;
-
-                                    FieldType::Date:
-                                        begin
-                                            MatchedDataColInStream[I].Read(EvalDate);
-                                            MatchedFieldRef[I].Value := EvalDate;
-                                        end;
-
-                                    FieldType::Time:
-                                        begin
-                                            MatchedDataColInStream[I].Read(EvalTime);
-                                            MatchedFieldRef[I].Value := EvalTime;
-                                        end;
-
-                                    FieldType::DateTime:
-                                        begin
-                                            MatchedDataColInStream[I].Read(EvalDateTime);
-                                            MatchedFieldRef[I].Value := EvalDateTime;
-                                        end;
-
-                                    FieldType::Option:
-                                        begin
-                                            MatchedDataColInStream[I].Read(EvalOption);
-                                            MatchedFieldRef[I].Value := EvalOption;
-                                        end;
-
-                                    FieldType::Guid:
-                                        begin
-                                            MatchedDataColInStream[I].Read(EvalGuid);
-                                            MatchedFieldRef[I].Value := EvalGuid;
-                                        end;
-
-                                    FieldType::Decimal:
-                                        begin
-                                            MatchedDataColInStream[I].Read(EvalDec);
-                                            MatchedFieldRef[I].Value := EvalDec;
-                                        end;
-
-                                    FieldType::Integer:
-                                        begin
-                                            MatchedDataColInStream[I].Read(EvalInt);
-                                            MatchedFieldRef[I].Value := EvalInt;
-                                        end;
-
-                                    FieldType::BigInteger:
-                                        begin
-                                            MatchedDataColInStream[I].Read(EvalBigInt);
-                                            MatchedFieldRef[I].Value := EvalBigInt;
-                                        end;
-
-                                    // Unknown ???
-                                    else begin
-                                        MatchedDataColInStream[I].Read(TextData);
-                                        MatchedFieldRef[I].Value := TextData;
-                                    end;
-                                end;
-                        //if not EvaluateBinaryToBCField(BCField, MatchedDataColInStream[I]) then
-                        //    PipouMgt.LogParsingFieldWarningMessage(ArchiveFile, RecordRef.RecordId, StrSubstNo('Unable to parse value into field %1, stream position %2 : %3', BCField.Caption, DataInStream.Position, GetLastErrorText));
-
-                        #region FK dict (AL-ColStore)
-                        // Dictionary encoded columns are grouped at the end of the matched index space, so neither
-                        // loop pays a per field test. Ordinal into the parent primary key values : one List.Get
-                        // instead of reading the literal back out of the column stream.
-                        if EnableFieldDict then
-                            for I := DictFirstIdx to OptFirstIdx - 1 do
-                                if not FieldsMatchedColumnEmpty[I] then begin
-                                    MatchedDataColInStream[I].Read(EvalByte);
-                                    case EvalByte of
-                                        0:
-                                            MatchedFieldRef[I].Value := '';
-                                        255: // sentinel
-                                            begin
-                                                MatchedDataColInStream[I].Read(EvalDataText); // dangling FK : literal written inline
-                                                MatchedFieldRef[I].Value := copystr(EvalDataText, 1, FieldsMatchedLen[I]);
-                                            end;
-                                        else begin
-                                            if EvalByte <> LastDictOrd[I] then begin
-                                                // Last value cache : a FK column repeats the same parent over consecutive rows,
-                                                LastDictOrd[I] := EvalByte;
-                                                LastDictValue[I] := copystr(DictFlat.Get(FieldsMatchedDictBase[I] + EvalByte), 1, FieldsMatchedLen[I]);
-                                            end;
-                                            MatchedFieldRef[I].Value := LastDictValue[I];
-                                        end;
-                                    end;
-                                end;
-                        #endregion
-
-                        #region Option dict (AL-ColStore)
-                        // Dense byte back to the real member ordinal : a direct index into the ordinal array, no
-                        // search at all on this side.
-                        if EnableOptDict then
-                            for I := OptFirstIdx to FieldMatchedCount do
-                                if not FieldsMatchedColumnEmpty[I] then begin
-                                    MatchedDataColInStream[I].Read(EvalByte);
-                                    if EvalByte = 255 then
-                                        MatchedDataColInStream[I].Read(EvalOption) // not a declared member : real ordinal written inline
-                                    else
-                                        EvalOption := OptOrdinals[OptSlot[I], EvalByte + 1];
-                                    MatchedFieldRef[I].Value := EvalOption;
-                                end;
-                        #endregion
-
-                        if not TryInsertRecRef(RecordRef) then
-                            PipouMgt.LogInsertRecErrorMessage(ArchiveFile, RecordRef.RecordId, GetLastErrorText());
-                        // No Clear + Open : buffer reused, every non-empty column rewritten next record (see FieldRef cache above)
-                        RecorsNbUnChecked += 1;
-                        if RecorsNbUnChecked >= 500 then
-                            UpdateImportProgress(RecorsNbUnChecked, FileRecordPosition, Table, ArchiveFile, Thread);
-                    end
-                #endregion
-                else
-                    #region AL-Row
-                    // Row oriented
-                    while (not DataInStream.EOS and (RecorsNbUnChecked + FileRecordPosition < LocalNbRecs)) do begin
-                        for I := 1 to FieldInDataCount do
-                            if (FieldsOriginalMatchedIndex[I] = 0) or FieldsOriginalColumnEmpty[I] then
-                                //SkipBinaryBytesBCField(FieldsOriginalTypeList[I], DataInStream)
-                                // Skip/Read instream byte without handling the value (when no mapping available for import)
-                                case FieldsOriginalTypeList[I] of
-                                    "TOO Fields Types"::BLOB:
-                                        begin
-                                            DataInStream.Read(EvalInt);
-                                            DataInStream.Position := Min(DataInStream.Position + EvalInt, DataInStream.Length); // skip blob content
-                                        end;
-                                    "TOO Fields Types"::Media:
-                                        begin
-                                            // Length, Guid, Mime Type, Width, Height, Desciption, Content
-                                            DataInStream.Read(EvalInt);
-                                            if EvalInt > 0 then begin
-                                                DataInStream.Position := DataInStream.Position + 16; // media guid
-                                                DataInStream.Read(EvalDataText); // Mime Type
-                                                DataInStream.Position := DataInStream.Position + 8; // Width, Height 2 x Integer (2x4=8)
-                                                DataInStream.Read(EvalDataText);
-                                                DataInStream.Position := Min(DataInStream.Position + EvalInt, DataInStream.Length); // skip blob content
-                                            end;
-                                        end;
-                                    "TOO Fields Types"::MediaSet:
-                                        begin
-                                            // Media count, MediaSet ID, (Media Index, Length, Guid, Mime Type, Width, Height, Desciption, Content)[n]
-                                            DataInStream.Read(GenericMediaCount);
-                                            if GenericMediaCount > 0 then begin
-                                                DataInStream.Position := DataInStream.Position + 16; // mediaset guid
-                                                for GenericMediaI := 1 to GenericMediaCount do begin
-                                                    DataInStream.Position := DataInStream.Position + 24; // media index (4) + length (4) + guid (16) = 24
-                                                    DataInStream.Read(EvalDataText); // Mime Type
-                                                    DataInStream.Position := DataInStream.Position + 8; // Width, Height : 2 x Integer (2x4=8)
-                                                    DataInStream.Read(EvalDataText); // description
-                                                    DataInStream.Position := Min(DataInStream.Position + EvalInt, DataInStream.Length); // skip blob content
-                                                end;
-                                            end;
-                                        end;
-                                    "TOO Fields Types"::Text,
-                                    "TOO Fields Types"::Code,
-                                    "TOO Fields Types"::DateFormula,
-                                    "TOO Fields Types"::RecordID:
-                                        DataInStream.Read(EvalDataText);
-                                    // Fixed lengths skip :
-                                    "TOO Fields Types"::Duration:
-                                        DataInStream.Position := Min(DataInStream.Position + 8, DataInStream.Length);
-                                    "TOO Fields Types"::Date:
-                                        DataInStream.Position := Min(DataInStream.Position + 4, DataInStream.Length);
-                                    "TOO Fields Types"::Time:
-                                        DataInStream.Position := Min(DataInStream.Position + 4, DataInStream.Length);
-                                    "TOO Fields Types"::DateTime:
-                                        DataInStream.Position := Min(DataInStream.Position + 8, DataInStream.Length);
-                                    "TOO Fields Types"::Boolean:
-                                        DataInStream.Position := Min(DataInStream.Position + 1, DataInStream.Length);
-                                    "TOO Fields Types"::GUID:
-                                        DataInStream.Position := Min(DataInStream.Position + 16, DataInStream.Length);
-                                    "TOO Fields Types"::Decimal:
-                                        DataInStream.Position := Min(DataInStream.Position + 12, DataInStream.Length);
-                                    "TOO Fields Types"::Option,
-                                    "TOO Fields Types"::Integer:
-                                        DataInStream.Position := Min(DataInStream.Position + 4, DataInStream.Length);
-                                    "TOO Fields Types"::BigInteger:
-                                        DataInStream.Position := Min(DataInStream.Position + 8, DataInStream.Length);
-                                    // Unknown ???
-                                    else
-                                        DataInStream.Read(EvalDataText);
-                                end
-                            else
-                                case OrigFlatFieldRefType[I] of
-                                    FieldType::Blob:
-                                        BlobMgt.ImportBlobBinData(OrigFlatFieldRef[I], DataInStream);
-
-                                    FieldType::Media:
-                                        begin
-                                            BlobMgt.ImportMediaBinary(EvalGuid, DataInStream);
-                                            OrigFlatFieldRef[I].Value := EvalGuid;
-                                        end;
-
-                                    FieldType::MediaSet:
-                                        begin
-                                            BlobMgt.ImportMediaSetBinary(EvalGuid, DataInStream);
-                                            OrigFlatFieldRef[I].Value := EvalGuid;
-                                        end;
-
-                                    FieldType::Text,
-                                    FieldType::Code:
-                                        begin
-                                            DataInStream.Read(TextData);
-                                            OrigFlatFieldRef[I].Value := CopyStr(TextData, 1, OrigFlatLen[I]); // cached Field.Len, avoids the FieldRef.Length interop read
-                                        end;
-
-                                    FieldType::DateFormula:
-                                        begin
-                                            DataInStream.Read(TextData);
-                                            if not TextData.StartsWith('<') then
-                                                Evaluate(EvalDateFormula, '<' + TextData + '>')
-                                            else
-                                                Evaluate(EvalDateFormula, TextData);
-                                            OrigFlatFieldRef[I].Value := EvalDateFormula;
-                                        end;
-
-                                    FieldType::RecordId:
-                                        begin
-                                            DataInStream.Read(TextData);
-                                            Evaluate(EvalRecID, TextData.Replace('{', '').Replace('}', ''));
-                                            OrigFlatFieldRef[I].Value := EvalRecID;
-                                        end;
-
-                                    FieldType::Duration:
-                                        begin
-                                            DataInStream.Read(EvalDuration);
-                                            OrigFlatFieldRef[I].Value := EvalDuration;
-                                        end;
-
-                                    FieldType::Boolean:
-                                        begin
-                                            DataInStream.Read(EvalByte);
-                                            // Unconditional write : the record buffer is reused across records
-                                            OrigFlatFieldRef[I].Value := EvalByte = 1;
-                                        end;
-
-                                    FieldType::Date:
-                                        begin
-                                            DataInStream.Read(EvalDate);
-                                            OrigFlatFieldRef[I].Value := EvalDate;
-                                        end;
-
-                                    FieldType::Time:
-                                        begin
-                                            DataInStream.Read(EvalTime);
-                                            OrigFlatFieldRef[I].Value := EvalTime;
-                                        end;
-
-                                    FieldType::DateTime:
-                                        begin
-                                            DataInStream.Read(EvalDateTime);
-                                            OrigFlatFieldRef[I].Value := EvalDateTime;
-                                        end;
-
-                                    FieldType::Option:
-                                        begin
-                                            DataInStream.Read(EvalOption);
-                                            OrigFlatFieldRef[I].Value := EvalOption;
-                                        end;
-
-                                    FieldType::Guid:
-                                        begin
-                                            DataInStream.Read(EvalGuid);
-                                            OrigFlatFieldRef[I].Value := EvalGuid;
-                                        end;
-
-                                    FieldType::Decimal:
-                                        begin
-                                            DataInStream.Read(EvalDec);
-                                            OrigFlatFieldRef[I].Value := EvalDec;
-                                        end;
-
-                                    FieldType::Integer:
-                                        begin
-                                            DataInStream.Read(EvalInt);
-                                            OrigFlatFieldRef[I].Value := EvalInt;
-                                        end;
-
-                                    FieldType::BigInteger:
-                                        begin
-                                            DataInStream.Read(EvalBigInt);
-                                            OrigFlatFieldRef[I].Value := EvalBigInt;
-                                        end;
-
-                                    // Unknown ???
-                                    else begin
-                                        DataInStream.Read(TextData);
-                                        OrigFlatFieldRef[I].Value := TextData;
-                                    end;
-                                end;
-                        //if not EvaluateBinaryToBCField(BCField, DataInStream) then
-                        //    PipouMgt.LogParsingFieldWarningMessage(ArchiveFile, RecordRef.RecordId, StrSubstNo('Unable to parse value into field %1, stream position %2', BCField.Caption, DataInStream.Position));
-                        if not TryInsertRecRef(RecordRef) then
-                            PipouMgt.LogInsertRecErrorMessage(ArchiveFile, RecordRef.RecordId, GetLastErrorText());
-                        // No Clear + Open : buffer reused, every non-empty column rewritten next record (see FieldRef cache above)
-                        RecorsNbUnChecked += 1;
-                        if RecorsNbUnChecked >= 500 then
-                            UpdateImportProgress(RecorsNbUnChecked, FileRecordPosition, Table, ArchiveFile, Thread);
-                    end;
-        #endregion
-
+        if ImportBaseDT = 0DT then
+            Evaluate(ImportBaseDT, '1753-01-02T00:00:00Z', 9); // datetime v base, one day later : 1753-01-01 is 0DT (TOO CARC Codec)
+        if not P10Ready then begin
+            P10[1] := 1;
+            for D := 2 to ArrayLen(P10) do
+                P10[D] := P10[D - 1] * 10;
+            P10Ready := true;
         end;
-
+        // Rows by batches of at most 256 : every slot decodes its values of the batch in one tight loop (DecodeBatch), then
+        // the rows are built and inserted (InsertBatch). A procedure call per cell costs ~450 ns : here one call per slot
+        // and per batch. Every codec is sequential : the rows before the imported company are decoded too, in batches of
+        // their own (never inserted, their blobs are skipped).
+        LastRow := RowFrom + RowCount - 1;
+        Row := 0;
+        while Row <= LastRow do begin
+            InRange := Row >= RowFrom;
+            if InRange then
+                Cnt := LastRow - Row + 1
+            else
+                Cnt := RowFrom - Row;
+            if Cnt > 256 then
+                Cnt := 256;
+            for D := 1 to SlotCount do
+                DecodeBatch(D, Cnt, InRange);
+            if InRange then begin
+                InsertBatch(RecordRef, ArchiveFile, Cnt, IsUserTable, IsMediaTable);
+                RecorsNbUnChecked += Cnt;
+                ChunkWeightDone += Cnt * RowWeight;
+                TotalProceedWeight += Cnt * RowWeight;
+                ChunkCostDone += Cnt * RowCost;
+                TotalProceedCost += Cnt * RowCost;
+                if RecorsNbUnChecked >= 1000 then
+                    UpdateImportProgress(RecorsNbUnChecked, FileRecordPosition, Table, ArchiveFile, Thread);
+            end;
+            Row += Cnt;
+        end;
         FileRecordPosition += RecorsNbUnChecked;
         TotalProceedRec += RecorsNbUnChecked;
         #endregion
 
         // Free RAM
         RecordRef.Close();
-        if ArchiveFile."Column Storage" then
-            Clear(ColStoreMgt); // free memory from column datas
+        Clear(ColStoreMgt);
+        Clear(SlotBlob);
+        Clear(SlotOwnBlob);
+        Clear(SlotMainBlob);
+        Clear(SlotAuxBlob);
+        Clear(SlotFlagBlob);
 
         #region Commit
-        // Thread Status
         Thread."Current File Progress %" := 100;
         Thread."Total Rec. Proceed" := TotalProceedRec;
+        Thread."Weight Proceed" := TotalProceedWeight;
+        Thread."Cost Proceed" := TotalProceedCost;
         Thread.Status := Thread.Status::Commiting;
         Thread.Modify();
         Commit();
-
-        // Commit
-        if UseSQL then begin
-#if ONPREM
-            ClearLastError();
-            // Table lock only when a single thread feeds this table; per-row locks when several do (allows concurrent bulk insert)
-            if SQLCommitBulkInserts(not TableImportedByMultipleThreads(ArchiveFile)) then begin
-                SelectLatestVersion();
-                // LockTable + Get by PK = row-level UPDLOCK, avoids table/range lock for BC < 23 (before tri-state lock versions)
-                LockedArchiveFile.LockTable(true);
-                LockedArchiveFile.SetRange("Archive Name", ArchiveFile."Archive Name");
-                LockedArchiveFile.SetRange("Archive ID", ArchiveFile."Archive ID");
-                LockedArchiveFile.SetRange("File Name", ArchiveFile."File Name");
-                LockedArchiveFile.ModifyAll(Imported, true, false); // Avoid double sql round trip get + modify
-                Commit();
-
-                // Last chunk of this table (whatever thread fed the others) : put the secondary indexes back.
-                // "Import Completed" is a FlowField over the files still flagged not imported, so it only turns
-                // true once every chunk of the table is committed.
-                SelectLatestVersion();
-                ArchiveTable.LockTable();
-                ArchiveTable.Get(Archive."Archive ID", ArchiveFile."Table ID");
-                ArchiveTable.CalcFields("Import Completed");
-                if ArchiveTable."Indexes Disabled" and ArchiveTable."Import Completed" then begin
-                    Thread.Status := Thread.Status::"Rebuilding Indexes";
-                    Thread.Modify();
-                    Commit();
-                    // Returns how many are STILL disabled : anything but 0 means a rebuild did not go through
-                    DisabledIdxCount := SQLBulkmporterHelper.RebuildDisabledIndexes(GetSqlConnectionString(), BaseTableSQLName);
-                    DisabledIdxCount += SQLBulkmporterHelper.RebuildDisabledIndexes(GetSqlConnectionString(), ExtTableSQLName);
-                    ArchiveTable.Get(Archive."Archive ID", ArchiveFile."Table ID");
-                    ArchiveTable."Indexes Disabled" := false;
-                    ArchiveTable."Disabled Indexes Count" := DisabledIdxCount;
-                    ArchiveTable.Modify();
-                    Commit();
-                    if DisabledIdxCount > 0 then
-                        PipouMgt.LogParsingFieldWarningMessage(ArchiveFile, EmptyRecID, StrSubstNo('%1 secondary indexes or SIFT views are still disabled on table "%2" after the rebuild.', DisabledIdxCount, Table."Table Name"));
-                end;
-            end else begin
-                // Compact DotNet error :
-                CleanedErr := GetLastErrorText();
-                if CleanedErr.IndexOf(' : ') > 0 then
-                    CleanedErr := CopyStr(CleanedErr, CleanedErr.IndexOf(' : ') + 3);
-                if CleanedErr.IndexOf('Error: ') > 0 then
-                    CleanedErr := CopyStr(CleanedErr, CleanedErr.IndexOf('Error: ') + 7);
-                PipouMgt.LogCommitErrorMessage(ArchiveFile, CleanedErr);
-            end;
-#endif
-        end else begin
-            ClearLastError();
-            if TryCommit() then begin
-                // LockTable + Get by PK = row-level UPDLOCK, avoids table/range lock for BC < 23 (before tri-state lock versions)
-                LockedArchiveFile.LockTable(true);
-                LockedArchiveFile.SetRange("Archive Name", ArchiveFile."Archive Name");
-                LockedArchiveFile.SetRange("Archive ID", ArchiveFile."Archive ID");
-                LockedArchiveFile.SetRange("File Name", ArchiveFile."File Name");
-                LockedArchiveFile.ModifyAll(Imported, true, false); // Avoid double sql round trip get + modify
-                Commit();
-            end else
-                PipouMgt.LogCommitErrorMessage(ArchiveFile, GetLastErrorText());
-        end;
+        ClearLastError();
+        if TryCommit() then
+            MarkImported(ArchiveFile)
+        else
+            PipouMgt.LogCommitErrorMessage(ArchiveFile, GetLastErrorText());
         #endregion
+    end;
+
+    /// <summary>Start and duration of the import of a chunk, kept on its file record : the data to calibrate the remaining duration estimate.</summary>
+    local procedure LogChunkTiming(var ArchiveFile: Record "TOO Pipou Archive Files"; StartedAt: DateTime)
+    var
+        LockedArchiveFile: Record "TOO Pipou Archive Files";
+        DurationMs: Integer;
+    begin
+        DurationMs := CurrentDateTime() - StartedAt;
+        // Same row-level update as MarkImported
+        LockedArchiveFile.LockTable(true);
+        LockedArchiveFile.SetRange("Archive Name", ArchiveFile."Archive Name");
+        LockedArchiveFile.SetRange("Archive ID", ArchiveFile."Archive ID");
+        LockedArchiveFile.SetRange("File Name", ArchiveFile."File Name");
+        LockedArchiveFile.ModifyAll("Import Started At", StartedAt, false);
+        LockedArchiveFile.ModifyAll("Import Duration (ms)", DurationMs, false);
+        Commit();
+    end;
+
+    local procedure MarkImported(var ArchiveFile: Record "TOO Pipou Archive Files")
+    var
+        LockedArchiveFile: Record "TOO Pipou Archive Files";
+    begin
+        // LockTable + filter by PK = row-level UPDLOCK, avoids table/range lock for BC < 23 (before tri-state lock versions)
+        LockedArchiveFile.LockTable(true);
+        LockedArchiveFile.SetRange("Archive Name", ArchiveFile."Archive Name");
+        LockedArchiveFile.SetRange("Archive ID", ArchiveFile."Archive ID");
+        LockedArchiveFile.SetRange("File Name", ArchiveFile."File Name");
+        LockedArchiveFile.ModifyAll(Imported, true, false); // Avoid double sql round trip get + modify
+        Commit();
     end;
 
     [TryFunction]
@@ -1434,16 +492,1032 @@ tabledata "Workflow Step Argument Archive" = rimd,
     begin
         Commit();
     end;
+    #endregion
 
-    local procedure TableImportedByMultipleThreads(var ArchiveFile: Record "TOO Pipou Archive Files"): Boolean
+    #region Entities
+    /// <summary>
+    /// Rows of the chunk belonging to <paramref name="EntityID"/> (CARC.md §3.2) : one run per company, so one range.
+    /// A shared table (DataPerCompany = false, entity 0) imports all its rows.
+    /// </summary>
+    procedure EntityRange(var ArchiveFile: Record "TOO Pipou Archive Files"; PerEntity: Boolean; EntityID: Integer; var RowFrom: Integer; var RowCount: Integer)
     var
-        OtherFiles: Record "TOO Pipou Archive Files";
+        Part: Text;
+        Sep: Integer;
+        RunEntity: Integer;
+        RunRows: Integer;
+        Start: Integer;
     begin
-        // Same table fed by files assigned to another thread → concurrent bulk insert into one SQL table
-        OtherFiles.SetRange("Archive ID", ArchiveFile."Archive ID");
-        OtherFiles.SetRange("Table ID", ArchiveFile."Table ID");
-        OtherFiles.SetFilter("Affected Thread", '<>%1', ArchiveFile."Affected Thread");
-        exit(not OtherFiles.IsEmpty());
+        RowFrom := 0;
+        RowCount := 0;
+        if (not PerEntity) or (ArchiveFile."Entity Runs" = '') then begin
+            RowCount := ArchiveFile."Number Of Recs";
+            exit;
+        end;
+        Start := 0;
+        foreach Part in ArchiveFile."Entity Runs".Split(';') do
+            if Part <> '' then begin
+                Sep := StrPos(Part, ':');
+                Evaluate(RunEntity, CopyStr(Part, 1, Sep - 1));
+                Evaluate(RunRows, CopyStr(Part, Sep + 1));
+                if RunEntity = EntityID then begin
+                    RowFrom := Start;
+                    RowCount := RunRows;
+                    exit;
+                end;
+                Start += RunRows;
+            end;
+    end;
+
+    procedure EntityRowCount(var ArchiveFile: Record "TOO Pipou Archive Files"; PerEntity: Boolean; EntityID: Integer): Integer
+    var
+        RowFrom: Integer;
+        RowCount: Integer;
+    begin
+        EntityRange(ArchiveFile, PerEntity, EntityID, RowFrom, RowCount);
+        exit(RowCount);
+    end;
+    #endregion
+
+    #region Decoder slots
+    /// <summary>
+    /// Decoder slot of a field for the current chunk, 0 when its column is absent (every value empty). Sources of a
+    /// sameAs / diffOf column get their slot first : DecodeSlot runs the slots in creation order.
+    /// </summary>
+    local procedure EnsureSlot(var Archive: Record "TOO Pipou Archive"; var ArchiveFile: Record "TOO Pipou Archive Files"; FieldNo: Integer): Integer
+    var
+        ArchField: Record "TOO Pipou Archive Fields";
+        Col: Integer;
+        D: Integer;
+        SameSlot: Integer;
+        DiffSlot: Integer;
+        Kind: Integer;
+        CodecNo: Integer;
+        N: Integer;
+        RawIn: InStream;
+        FlagsOut: OutStream;
+        DataOut: OutStream;
+        FlagIn: InStream;
+        B: Byte;
+        R: Integer;
+        UnknownCodecErr: Label 'Chunk "%1", field %2 : codec "%3" is not supported by this application (newer CARC minor version).', Comment = 'Bloc "%1", champ %2 : le codec "%3" n''est pas pris en charge par cette application (version mineure CARC plus récente).';
+        TooManyErr: Label 'Chunk "%1" : too many columns to decode.', Comment = 'Bloc "%1" : trop de colonnes à décoder.';
+        SourceErr: Label 'Chunk "%1", field %2 : modifier source %3 is not a field of the archive.', Comment = 'Bloc "%1", champ %2 : la source %3 du modificateur n''est pas un champ de l''archive.';
+        SameAsKindErr: Label 'Chunk "%1", field %2 : sameAs is not allowed on kind "%3".', Comment = 'Bloc "%1", champ %2 : sameAs n''est pas autorisé sur le type "%3".';
+    begin
+        for D := 1 to SlotCount do
+            if SlotField[D] = FieldNo then
+                exit(D);
+        Col := ColStoreMgt.ColumnIndexOf(FieldNo);
+        if Col = 0 then
+            exit(0);
+        if not ArchField.Get(Archive."Archive ID", ArchiveFile."Table ID", FieldNo) then
+            Error(SourceErr, ArchiveFile."File Name", FieldNo, FieldNo);
+        Kind := ArchField.Kind;
+        CodecNo := Codec.CodecFromName(ColStoreMgt.ColumnCodec(Col));
+        if CodecNo = 0 then
+            Error(UnknownCodecErr, ArchiveFile."File Name", FieldNo, ColStoreMgt.ColumnCodec(Col));
+        // Sources first
+        if ColStoreMgt.ColumnSameAs(Col) <> 0 then begin
+            if Kind in [Codec.KindBlob(), Codec.KindRef()] then
+                Error(SameAsKindErr, ArchiveFile."File Name", FieldNo, Codec.KindName(Kind));
+            SameSlot := EnsureSlot(Archive, ArchiveFile, ColStoreMgt.ColumnSameAs(Col));
+            if SameSlot = 0 then
+                Error(SourceErr, ArchiveFile."File Name", FieldNo, ColStoreMgt.ColumnSameAs(Col));
+        end;
+        if ColStoreMgt.ColumnDiffOf(Col) <> 0 then begin
+            DiffSlot := EnsureSlot(Archive, ArchiveFile, ColStoreMgt.ColumnDiffOf(Col));
+            if DiffSlot = 0 then
+                Error(SourceErr, ArchiveFile."File Name", FieldNo, ColStoreMgt.ColumnDiffOf(Col));
+        end;
+        if SlotCount >= ArrayLen(SlotField) then
+            Error(TooManyErr, ArchiveFile."File Name");
+        SlotCount += 1;
+        D := SlotCount;
+        SlotField[D] := FieldNo;
+        SlotKind[D] := Kind;
+        case Kind of
+            4:
+                SlotStore[D] := 2;
+            9:
+                SlotStore[D] := 3;
+            8:
+                SlotStore[D] := 4;
+            10, 11:
+                SlotStore[D] := 0;
+            else
+                SlotStore[D] := 1;
+        end;
+        SlotCodec[D] := CodecNo;
+        SlotSame[D] := SameSlot;
+        SlotDiff[D] := DiffSlot;
+        SlotPrevBig[D] := 0;
+        SlotPrevText[D] := '';
+        SlotPrevAscii[D] := 0;
+        SlotCodePos[D] := 0;
+
+        // Column bytes. A sameAs column : the flag bytes go to their own stream, the own values are decoded like a column.
+        ColStoreMgt.GetColumnBlob(Col, SlotBlob[D]);
+        N := ChunkRows;
+        if SameSlot <> 0 then begin
+            SlotBlob[D].CreateInStream(RawIn);
+            Clear(SlotFlagBlob[D]);
+            SlotFlagBlob[D].CreateOutStream(FlagsOut);
+            CopyStream(FlagsOut, RawIn, ChunkRows);
+            Clear(SlotOwnBlob[D]);
+            SlotOwnBlob[D].CreateOutStream(DataOut);
+            CopyStream(DataOut, RawIn);
+            // Own values : the non zero flags
+            SlotFlagBlob[D].CreateInStream(FlagIn);
+            N := 0;
+            for R := 1 to ChunkRows do begin
+                FlagIn.Read(B);
+                if B <> 0 then
+                    N += 1;
+            end;
+            SlotFlagBlob[D].CreateInStream(SlotFlags[D]);
+            SlotOwnBlob[D].CreateInStream(SlotIn[D]);
+        end else
+            SlotBlob[D].CreateInStream(SlotIn[D]); // raw : on a UTF-8 InStream Read(Byte) decodes a character (SetupCodec reopens the text codecs)
+        SetupCodec(Archive, ArchiveFile, D, N);
+        exit(D);
+    end;
+
+    /// <summary>Per codec preparation (CARC.md §6) : header, dictionary entries, secondary streams.</summary>
+    local procedure SetupCodec(var Archive: Record "TOO Pipou Archive"; var ArchiveFile: Record "TOO Pipou Archive Files"; D: Integer; N: Integer)
+    var
+        ArchField: Record "TOO Pipou Archive Fields";
+        PlaneBlob: array[16] of Codeunit "Temp Blob";
+        PlaneIn: array[16] of InStream;
+        PlaneOut: OutStream;
+        RowOut: OutStream;
+        AuxOut: OutStream;
+        MainOut: OutStream;
+        B: Byte;
+        E: Integer;
+        I: Integer;
+        K: Integer;
+        IntValue: Integer;
+        Code: BigInteger;
+        KindCodecErr: Label 'Chunk "%1", field %2 : codec "%3" is not allowed on kind "%4".', Comment = 'Bloc "%1", champ %2 : le codec "%3" n''est pas autorisé sur le type "%4".';
+        NoDictErr: Label 'Chunk "%1", field %2 : the archive dictionary "%3" is missing.', Comment = 'Bloc "%1", champ %2 : le dictionnaire d''archive "%3" est manquant.';
+    begin
+        // SlotIn[D] : the column's value bytes (its own values for a sameAs column). A codec with several regions
+        // moves them into SlotMainBlob / SlotAuxBlob and re-points the streams there.
+        case SlotCodec[D] of
+            Codec.CodecPlain():
+                if SlotKind[D] = Codec.KindText() then
+                    OpenSlotUtf8(D);
+            Codec.CodecVarint(), Codec.CodecDelta():
+                if not (SlotKind[D] in [Codec.KindI32(), Codec.KindI64(), Codec.KindDate(), Codec.KindTime(), Codec.KindDateTime()]) then
+                    Error(KindCodecErr, ArchiveFile."File Name", SlotField[D], Codec.CodecName(SlotCodec[D]), Codec.KindName(SlotKind[D]));
+            Codec.CodecPlanes():
+                case SlotKind[D] of
+                    Codec.KindDateTime():
+                        begin
+                            // n x i32 days, then n x i32 ms : the second plane gets its own stream
+                            Clear(SlotMainBlob[D]);
+                            SlotMainBlob[D].CreateOutStream(MainOut);
+                            CopyStream(MainOut, SlotIn[D], N * 4);
+                            Clear(SlotAuxBlob[D]);
+                            SlotAuxBlob[D].CreateOutStream(AuxOut);
+                            CopyStream(AuxOut, SlotIn[D]);
+                            SlotMainBlob[D].CreateInStream(SlotIn[D]);
+                            SlotAuxBlob[D].CreateInStream(SlotAux[D]);
+                        end;
+                    Codec.KindGuid():
+                        begin
+                            // 16 byte planes transposed back to 16 bytes per row, then read as plain GUIDs
+                            for K := 1 to 16 do begin
+                                PlaneBlob[K].CreateOutStream(PlaneOut);
+                                CopyStream(PlaneOut, SlotIn[D], N);
+                                PlaneBlob[K].CreateInStream(PlaneIn[K]);
+                            end;
+                            Clear(SlotMainBlob[D]);
+                            SlotMainBlob[D].CreateOutStream(RowOut);
+                            for I := 1 to N do
+                                for K := 1 to 16 do begin
+                                    PlaneIn[K].Read(B);
+                                    RowOut.Write(B);
+                                end;
+                            SlotMainBlob[D].CreateInStream(SlotIn[D]);
+                            SlotCodec[D] := Codec.CodecPlain();
+                        end;
+                    else
+                        Error(KindCodecErr, ArchiveFile."File Name", SlotField[D], Codec.CodecName(SlotCodec[D]), Codec.KindName(SlotKind[D]));
+                end;
+            Codec.CodecFront():
+                begin
+                    if SlotKind[D] <> Codec.KindText() then
+                        Error(KindCodecErr, ArchiveFile."File Name", SlotField[D], Codec.CodecName(SlotCodec[D]), Codec.KindName(SlotKind[D]));
+                    // The shared byte count is a single varint byte < 128 (WriteFront caps it) : readable as UTF-8
+                    OpenSlotUtf8(D);
+                end;
+            Codec.CodecDict():
+                begin
+                    // entries (chunk local), then n code bytes, then the escapes : codes and escapes get their own stream
+                    E := Codec.ReadUVarint(SlotIn[D]);
+                    case SlotKind[D] of
+                        Codec.KindText():
+                            begin
+                                SlotBase[D] := ChunkTexts.Count();
+                                for I := 1 to E do
+                                    ChunkTexts.Add(Codec.ReadUtf8Z(SlotIn[D]));
+                            end;
+                        Codec.KindI32():
+                            begin
+                                SlotBase[D] := ChunkInts.Count();
+                                for I := 1 to E do begin
+                                    SlotIn[D].Read(IntValue);
+                                    ChunkInts.Add(IntValue);
+                                end;
+                            end;
+                        else
+                            Error(KindCodecErr, ArchiveFile."File Name", SlotField[D], Codec.CodecName(SlotCodec[D]), Codec.KindName(SlotKind[D]));
+                    end;
+                    SplitCodesAndEscapes(D, N);
+                end;
+            Codec.CodecGlobal():
+                begin
+                    if not ArchField.Get(Archive."Archive ID", ArchiveFile."Table ID", SlotField[D]) then
+                        Error(NoDictErr, ArchiveFile."File Name", SlotField[D], '');
+                    if not ArchiveDict.Get(Archive."Archive ID", ArchField."Dictionary File Name") then
+                        Error(NoDictErr, ArchiveFile."File Name", SlotField[D], ArchField."Dictionary File Name");
+                    // Archive dictionary : loaded once per thread into a flat list, a code is a direct index
+                    case SlotKind[D] of
+                        Codec.KindText():
+                            if not DictBaseByName.Get(ArchiveDict."File Name", SlotBase[D]) then begin
+                                SlotBase[D] := ArchiveDict.LoadImportDictionary(Archive."Archive ID", ArchiveDict."File Name", DictFlat);
+                                DictBaseByName.Set(ArchiveDict."File Name", SlotBase[D]);
+                            end;
+                        Codec.KindI32():
+                            if not IntDictBaseByName.Get(ArchiveDict."File Name", SlotBase[D]) then begin
+                                SlotBase[D] := ArchiveDict.LoadImportIntDictionary(Archive."Archive ID", ArchiveDict."File Name", IntDictFlat);
+                                IntDictBaseByName.Set(ArchiveDict."File Name", SlotBase[D]);
+                            end;
+                        else
+                            Error(KindCodecErr, ArchiveFile."File Name", SlotField[D], Codec.CodecName(SlotCodec[D]), Codec.KindName(SlotKind[D]));
+                    end;
+                    SlotDictCount[D] := ArchiveDict."Entry Count";
+                    SlotGlobalSize[D] := ArchField."Dict Index Size";
+                    if SlotGlobalSize[D] = 4 then begin
+                        // varint delta codes : the escapes start after the last code, only known once decoded
+                        SlotCodeBase[D] := ChunkCodes.Count();
+                        Code := 0;
+                        for I := 1 to N do begin
+                            Code += Codec.ReadSVarint(SlotIn[D]);
+                            IntValue := Code;
+                            ChunkCodes.Add(IntValue);
+                        end;
+                        // the rest of the stream : the escapes, text ones decoded through their own UTF-8 stream
+                        if SlotKind[D] = Codec.KindText() then begin
+                            Clear(SlotAuxBlob[D]);
+                            SlotAuxBlob[D].CreateOutStream(AuxOut);
+                            CopyStream(AuxOut, SlotIn[D]);
+                            SlotAuxBlob[D].CreateInStream(SlotAux[D], TextEncoding::UTF8);
+                        end else
+                            SlotAux[D] := SlotIn[D];
+                    end else begin
+                        SlotGlobalSize[D] := 1;
+                        SplitCodesAndEscapes(D, N);
+                    end;
+                end;
+            Codec.CodecTableDict():
+                begin
+                    if SlotKind[D] <> Codec.KindText() then
+                        Error(KindCodecErr, ArchiveFile."File Name", SlotField[D], Codec.CodecName(SlotCodec[D]), Codec.KindName(SlotKind[D]));
+                    SlotBase[D] := TableDictState(ArchiveFile, SlotField[D], SlotIn[D]);
+                end;
+        end;
+    end;
+
+    /// <summary>dict / global size 1 : the n code bytes and the escapes after them, each on its own stream.</summary>
+    local procedure SplitCodesAndEscapes(D: Integer; N: Integer)
+    var
+        CodesOut: OutStream;
+        EscOut: OutStream;
+    begin
+        Clear(SlotMainBlob[D]);
+        SlotMainBlob[D].CreateOutStream(CodesOut);
+        CopyStream(CodesOut, SlotIn[D], N);
+        Clear(SlotAuxBlob[D]);
+        SlotAuxBlob[D].CreateOutStream(EscOut);
+        CopyStream(EscOut, SlotIn[D]);
+        SlotMainBlob[D].CreateInStream(SlotIn[D]);
+        if SlotKind[D] = Codec.KindText() then
+            SlotAuxBlob[D].CreateInStream(SlotAux[D], TextEncoding::UTF8)
+        else
+            SlotAuxBlob[D].CreateInStream(SlotAux[D]); // i32 escapes : Read(Integer), raw
+    end;
+
+    /// <summary>Text only columns (plain, front) : the column bytes reopened as UTF-8, nothing read from them yet.</summary>
+    local procedure OpenSlotUtf8(D: Integer)
+    begin
+        if SlotSame[D] <> 0 then
+            SlotOwnBlob[D].CreateInStream(SlotIn[D], TextEncoding::UTF8)
+        else
+            SlotBlob[D].CreateInStream(SlotIn[D], TextEncoding::UTF8);
+    end;
+
+    /// <summary>
+    /// Rows of a decoded batch into the record buffer, then inserted. HOT loop first and alone in its procedure (the JIT
+    /// inlines the runtime hooks of a method in source order until a budget is spent). One case per cell on the action
+    /// resolved once per chunk (ImportTableData), most frequent ones first : 1 text, 2 integer, 3 option, 4 decimal,
+    /// 5 date, 6 boolean, 7 datetime, 8 guid, 9 time, 10 integer kind as is (BigInteger...), 11 duration, 12 integer
+    /// kind into a decimal, 13 date formula, 14 table filter, 15 blob, 16 record ID.
+    /// </summary>
+    local procedure InsertBatch(var RecordRef: RecordRef; var ArchiveFile: Record "TOO Pipou Archive Files"; Cnt: Integer; IsUserTable: Boolean; IsMediaTable: Boolean)
+    var
+        R: Integer;
+        M: Integer;
+        I: Integer;
+        EvalLang: Integer;
+        EvalOk: Boolean;
+        TableFilterErr: Label 'Table filter "%1" of field "%2" cannot be evaluated in this database.', Comment = 'Le filtre de table "%1" du champ "%2" ne peut pas être évalué dans cette base de données.';
+    begin
+        for R := 1 to Cnt do begin
+            for M := 1 to MatchedCount do begin
+                I := MBase[M] + R;
+                case MAct[M] of
+                    1:
+                        MFieldRef[M].Value := CopyStr(BatText[I], 1, MLen[M]);
+                    2:
+                        begin
+                            EvalInt := BatBig[I];
+                            MFieldRef[M].Value := EvalInt;
+                        end;
+                    3:
+                        begin
+                            EvalInt := BatBig[I];
+                            EvalOption := EvalInt;
+                            MFieldRef[M].Value := EvalOption;
+                        end;
+                    4:
+                        MFieldRef[M].Value := BatDec[I];
+                    5:
+                        begin
+                            // date p = days since 1753-01-01 << 1 | closing, 0 = 0D
+                            EvalInt := BatBig[I];
+                            if EvalInt <= 0 then
+                                EvalDate := 0D
+                            else
+                                if EvalInt mod 2 = 1 then
+                                    EvalDate := ClosingDate(17530101D + EvalInt div 2)
+                                else
+                                    EvalDate := 17530101D + EvalInt div 2;
+                            MFieldRef[M].Value := EvalDate;
+                        end;
+                    6:
+                        MFieldRef[M].Value := BatBig[I] <> 0;
+                    7:
+                        begin
+                            // datetime v = ms since 1753-01-01T00:00:00Z, 0 = 0DT
+                            if BatBig[I] = 0 then
+                                EvalDateTime := 0DT
+                            else
+                                EvalDateTime := ImportBaseDT + (BatBig[I] - 86400000);
+                            MFieldRef[M].Value := EvalDateTime;
+                        end;
+                    8:
+                        MFieldRef[M].Value := BatGuid[I];
+                    9:
+                        begin
+                            // time p = ms since midnight + 1, 0 = 0T
+                            EvalInt := BatBig[I];
+                            if EvalInt <= 0 then
+                                EvalTime := 0T
+                            else
+                                EvalTime := 000000T + (EvalInt - 1);
+                            MFieldRef[M].Value := EvalTime;
+                        end;
+                    10:
+                        MFieldRef[M].Value := BatBig[I];
+                    11:
+                        begin
+                            EvalDuration := BatBig[I];
+                            MFieldRef[M].Value := EvalDuration;
+                        end;
+                    12:
+                        begin
+                            EvalDec := BatBig[I];
+                            MFieldRef[M].Value := EvalDec;
+                        end;
+                    13:
+                        begin
+                            if (BatText[I] <> '') and not BatText[I].StartsWith('<') then
+                                Evaluate(EvalDateFormula, '<' + BatText[I] + '>')
+                            else
+                                Evaluate(EvalDateFormula, BatText[I]);
+                            MFieldRef[M].Value := EvalDateFormula;
+                        end;
+                    14:
+                        begin
+                            // en-US field captions, as the export wrote them (TOO CARC Codec). Never left
+                            // empty on failure : a permission without its security filter grants more.
+                            EvalLang := GlobalLanguage();
+                            GlobalLanguage(Codec.TableFilterLanguage());
+                            EvalOk := Evaluate(MFieldRef[M], BatText[I]);
+                            GlobalLanguage(EvalLang);
+                            if not EvalOk then
+                                Error(TableFilterErr, BatText[I], MFieldRef[M].Name);
+                        end;
+                    15:
+                        BlobMgt.ReadBlob(SlotIn[MSlot[M]], MFieldRef[M]);
+                    16: // BC binary RecordID, parsed only for the rows inserted (rare type)
+                        Codec.ReadRef(SlotIn[MSlot[M]], MFieldRef[M]);
+                end;
+            end;
+            if IsUserTable then
+                WriteUserRow(RecordRef, ArchiveFile)
+            else
+                if not TryInsertRecRef(RecordRef) then
+                    if not IsMediaTable then // a media payload already in the tenant : kept
+                        PipouMgt.LogInsertRecErrorMessage(ArchiveFile, RecordRef.RecordId, GetLastErrorText());
+        end;
+    end;
+
+    /// <summary>
+    /// Next Cnt values of slot D into its part of the batch arrays (BatBig / BatDec / BatText / BatGuid, at
+    /// (D - 1) x 256 + row of the batch). Codec and kind codes are literals : a Codec.CodecX() / KindX() case label is a
+    /// cross codeunit call per evaluation. Codecs : 1 plain, 2 varint, 3 delta, 4 planes, 5 front, 6 dict, 7 global,
+    /// 8 tabledict. Kinds : 1 bool, 2 i32, 3 i64, 4 dec, 5 date, 6 time, 7 datetime, 8 guid, 9 text, 10 blob, 11 ref.
+    /// sameAs : flag 0 = the source's value of this row, else an own value from the column's codec. The K own values are
+    /// decoded packed at the start of the slot's part, then spread to their rows from the last one (ExpandSameAs).
+    /// </summary>
+    local procedure DecodeBatch(D: Integer; Cnt: Integer; InRange: Boolean)
+    var
+        B: Byte;
+        K: Integer;
+        R: Integer;
+        Base: Integer;
+        Src: Integer;
+    begin
+        K := Cnt;
+        if SlotSame[D] <> 0 then begin
+            K := 0;
+            for R := 1 to Cnt do begin
+                SlotFlags[D].Read(B);
+                BatFlag[R] := B;
+                if B <> 0 then
+                    K += 1;
+            end;
+        end;
+        if K > 0 then
+            case SlotCodec[D] of
+                1:
+                    DecodePlain(D, K, InRange);
+                2, 3:
+                    DecodeVarint(D, K);
+                4:
+                    DecodePlanes(D, K);
+                5:
+                    DecodeFront(D, K);
+                6:
+                    DecodeDict(D, K);
+                7:
+                    DecodeGlobal(D, K);
+                8:
+                    DecodeTableDict(D, K);
+            end;
+        if SlotSame[D] <> 0 then
+            ExpandSameAs(D, Cnt, K);
+        // diffOf : the column holds the difference to its source (own values only)
+        if SlotDiff[D] <> 0 then
+            if (SlotStore[D] = 2) and (SlotStore[SlotDiff[D]] = 2) then begin
+                Base := (D - 1) * 256;
+                Src := (SlotDiff[D] - 1) * 256;
+                if SlotSame[D] = 0 then
+                    for R := 1 to Cnt do
+                        BatDec[Base + R] += BatDec[Src + R]
+                else
+                    for R := 1 to Cnt do
+                        if BatFlag[R] <> 0 then
+                            BatDec[Base + R] += BatDec[Src + R];
+            end;
+    end;
+
+    /// <summary>sameAs : the K packed own values to the rows flagged in BatFlag, from the last row (in place), the others take the source's value.</summary>
+    local procedure ExpandSameAs(D: Integer; Cnt: Integer; K: Integer)
+    var
+        R: Integer;
+        Base: Integer;
+        Src: Integer;
+    begin
+        Base := (D - 1) * 256;
+        Src := (SlotSame[D] - 1) * 256;
+        case SlotStore[D] of
+            1:
+                for R := Cnt downto 1 do
+                    if BatFlag[R] <> 0 then begin
+                        BatBig[Base + R] := BatBig[Base + K];
+                        K -= 1;
+                    end else
+                        BatBig[Base + R] := BatBig[Src + R];
+            2:
+                for R := Cnt downto 1 do
+                    if BatFlag[R] <> 0 then begin
+                        BatDec[Base + R] := BatDec[Base + K];
+                        K -= 1;
+                    end else
+                        BatDec[Base + R] := BatDec[Src + R];
+            3:
+                for R := Cnt downto 1 do
+                    if BatFlag[R] <> 0 then begin
+                        BatText[Base + R] := BatText[Base + K];
+                        K -= 1;
+                    end else
+                        BatText[Base + R] := BatText[Src + R];
+            4:
+                for R := Cnt downto 1 do
+                    if BatFlag[R] <> 0 then begin
+                        BatGuid[Base + R] := BatGuid[Base + K];
+                        K -= 1;
+                    end else
+                        BatGuid[Base + R] := BatGuid[Src + R];
+        end;
+    end;
+
+    /// <summary>plain : K values as CARC.md §5 writes them. Blobs and refs of inserted rows are read by InsertBatch, the others skipped here.</summary>
+    local procedure DecodePlain(D: Integer; K: Integer; InRange: Boolean)
+    var
+        B: Byte;
+        Scale: Byte;
+        I: Integer;
+        Last: Integer;
+        Code: Integer;
+        Hi: Integer;
+        Count: Integer;
+        Neg: Boolean;
+        Big: BigInteger;
+        MulBig: BigInteger;
+        Value: Decimal;
+        Mul: Decimal;
+        ScaleErr: Label 'CARC decimal scale %1 above 28.', Comment = 'Échelle décimale CARC %1 supérieure à 28.';
+    begin
+        I := (D - 1) * 256;
+        Last := I + K;
+        case SlotKind[D] of
+            9:
+                while I < Last do begin
+                    I += 1;
+                    SlotIn[D].Read(BatText[I]);
+                end;
+            2, 5, 6:
+                while I < Last do begin
+                    I += 1;
+                    SlotIn[D].Read(Code);
+                    BatBig[I] := Code;
+                end;
+            1:
+                while I < Last do begin
+                    I += 1;
+                    SlotIn[D].Read(B);
+                    BatBig[I] := B;
+                end;
+            4:
+                // dec : scale byte + svarint mantissa. BigInteger while the mantissa fits (8 bytes = 55 bits), decimal
+                // beyond : amounts take the fast path (same as TOO CARC Codec.ReadDecimal)
+                while I < Last do begin
+                    I += 1;
+                    SlotIn[D].Read(Scale);
+                    SlotIn[D].Read(B);
+                    Neg := B mod 2 = 1;
+                    Big := (B mod 128) div 2;
+                    MulBig := 64;
+                    Count := 0;
+                    while (B >= 128) and (Count < 7) do begin
+                        SlotIn[D].Read(B);
+                        Big += (B mod 128) * MulBig;
+                        MulBig *= 128;
+                        Count += 1;
+                    end;
+                    Value := Big;
+                    if B >= 128 then begin
+                        // Beyond 55 bits : decimal arithmetic, the multiplier only grows while bytes follow (2^97 would overflow)
+                        Mul := MulBig;
+                        repeat
+                            SlotIn[D].Read(B);
+                            Value += (B mod 128) * Mul;
+                            if B >= 128 then
+                                Mul *= 128;
+                        until B < 128;
+                    end;
+                    if Neg then
+                        Value := -Value - 1;
+                    if Scale > 0 then begin
+                        if Scale > 28 then
+                            Error(ScaleErr, Scale);
+                        Value := Value / P10[Scale + 1];
+                    end;
+                    BatDec[I] := Value;
+                end;
+            3, 7:
+                // i64 little endian : two i32 reads, the low one taken unsigned
+                while I < Last do begin
+                    I += 1;
+                    SlotIn[D].Read(Code);
+                    SlotIn[D].Read(Hi);
+                    Big := Hi;
+                    Big := Big * 4294967296L + Code;
+                    if Code < 0 then
+                        Big += 4294967296L;
+                    BatBig[I] := Big;
+                end;
+            8:
+                while I < Last do begin
+                    I += 1;
+                    SlotIn[D].Read(BatGuid[I]);
+                end;
+            10:
+                if not (InRange and (SlotMatched[D] <> 0)) then
+                    for I := 1 to K do
+                        BlobMgt.SkipBlob(SlotIn[D]);
+            11:
+                if not (InRange and (SlotMatched[D] <> 0)) then
+                    for I := 1 to K do
+                        Codec.SkipRef(SlotIn[D]);
+        end;
+    end;
+
+    /// <summary>varint (2) and delta (3) : K zigzag varints, inlined (TOO CARC Codec.ReadSVarint), delta adds them up.</summary>
+    local procedure DecodeVarint(D: Integer; K: Integer)
+    var
+        B: Byte;
+        I: Integer;
+        Last: Integer;
+        Neg: Boolean;
+        Delta: Boolean;
+        Value: BigInteger;
+        Mul: BigInteger;
+        Prev: BigInteger;
+    begin
+        I := (D - 1) * 256;
+        Last := I + K;
+        Delta := SlotCodec[D] = 3;
+        Prev := SlotPrevBig[D];
+        while I < Last do begin
+            I += 1;
+            SlotIn[D].Read(B);
+            Neg := B mod 2 = 1;
+            Value := (B mod 128) div 2;
+            if B >= 128 then begin
+                Mul := 64;
+                repeat
+                    SlotIn[D].Read(B);
+                    Value += (B mod 128) * Mul;
+                    if B >= 128 then
+                        Mul *= 128;
+                until B < 128;
+            end;
+            if Neg then
+                Value := -Value - 1;
+            if Delta then begin
+                Prev += Value;
+                BatBig[I] := Prev;
+            end else
+                BatBig[I] := Value;
+        end;
+        SlotPrevBig[D] := Prev;
+    end;
+
+    /// <summary>planes, datetime : day plane + ms plane.</summary>
+    local procedure DecodePlanes(D: Integer; K: Integer)
+    var
+        I: Integer;
+        Last: Integer;
+        Days: Integer;
+        Ms: Integer;
+        Big: BigInteger;
+    begin
+        I := (D - 1) * 256;
+        Last := I + K;
+        while I < Last do begin
+            I += 1;
+            SlotIn[D].Read(Days);
+            SlotAux[D].Read(Ms);
+            Big := Days;
+            BatBig[I] := Big * 86400000 + Ms;
+        end;
+    end;
+
+    /// <summary>front (CARC.md §4) : count of UTF-8 bytes shared with the previous value, then the rest (TOO CARC Codec.ReadFront inlined).</summary>
+    local procedure DecodeFront(D: Integer; K: Integer)
+    var
+        B: Byte;
+        I: Integer;
+        Last: Integer;
+        Bytes: Integer;
+        Mul: Integer;
+        Chars: Integer;
+        Done: Integer;
+        Len: Integer;
+        C: Integer;
+        Asc: Integer;
+        AllAscii: Boolean;
+        Prev: Text;
+        Suffix: Text;
+        NotOnBoundaryErr: Label 'CARC front coding : %1 shared bytes do not end on a character boundary of "%2".', Comment = 'Codage front CARC : %1 octets partagés ne tombent pas sur une limite de caractère de "%2".';
+    begin
+        I := (D - 1) * 256;
+        Last := I + K;
+        Prev := SlotPrevText[D];
+        Asc := SlotPrevAscii[D];
+        while I < Last do begin
+            I += 1;
+            SlotIn[D].Read(B);
+            Bytes := B mod 128;
+            if B >= 128 then begin
+                Mul := 128;
+                repeat
+                    SlotIn[D].Read(B);
+                    Bytes += (B mod 128) * Mul;
+                    if B >= 128 then
+                        Mul *= 128;
+                until B < 128;
+            end;
+            // shared bytes to shared characters (UTF-16 units) of the previous value. Asc = leading characters of Prev
+            // known to be ASCII (1 byte each) : within them the count is the same, no scan. Sorted keys share a stable
+            // prefix : the scan only runs over the few characters past it.
+            Len := StrLen(Prev);
+            if Bytes <= Asc then
+                Chars := Bytes
+            else begin
+                Chars := Asc;
+                Done := Asc;
+                AllAscii := true;
+                while (Done < Bytes) and (Chars < Len) do begin
+                    Chars += 1;
+                    C := Prev[Chars];
+                    if C < 128 then begin
+                        Done += 1;
+                        if AllAscii then
+                            Asc := Chars;
+                    end else begin
+                        AllAscii := false;
+                        if (C < 2048) or ((C >= 55296) and (C <= 57343)) then
+                            Done += 2 // 2 bytes, or half of a 4-byte surrogate pair
+                        else
+                            Done += 3;
+                    end;
+                end;
+                if Done <> Bytes then
+                    Error(NotOnBoundaryErr, Bytes, Prev);
+            end;
+            SlotIn[D].Read(Suffix);
+            case Chars of
+                0:
+                    Prev := Suffix;
+                Len:
+                    Prev += Suffix;
+                else
+                    Prev := CopyStr(Prev, 1, Chars) + Suffix;
+            end;
+            // the new value keeps the first Chars characters of the previous one : nothing is known past them
+            if Chars < Asc then
+                Asc := Chars;
+            BatText[I] := Prev;
+        end;
+        SlotPrevText[D] := Prev;
+        SlotPrevAscii[D] := Asc;
+    end;
+
+    /// <summary>dict : one code byte per value, 0 = empty, 255 = escape (next value of the escape stream), else an entry of the chunk.</summary>
+    local procedure DecodeDict(D: Integer; K: Integer)
+    var
+        B: Byte;
+        I: Integer;
+        Last: Integer;
+        DBase: Integer;
+        Code: Integer;
+    begin
+        I := (D - 1) * 256;
+        Last := I + K;
+        DBase := SlotBase[D];
+        if SlotKind[D] = 9 then
+            while I < Last do begin
+                I += 1;
+                SlotIn[D].Read(B);
+                if B = 0 then
+                    BatText[I] := ''
+                else
+                    if B < 255 then
+                        BatText[I] := ChunkTexts.Get(DBase + B)
+                    else
+                        SlotAux[D].Read(BatText[I]);
+            end
+        else
+            while I < Last do begin
+                I += 1;
+                SlotIn[D].Read(B);
+                if B = 0 then
+                    BatBig[I] := 0
+                else
+                    if B < 255 then
+                        BatBig[I] := ChunkInts.Get(DBase + B)
+                    else begin
+                        SlotAux[D].Read(Code);
+                        BatBig[I] := Code;
+                    end;
+            end;
+    end;
+
+    /// <summary>global : code into the archive dictionary (1 byte, 255 = escape ; or the chunk's pre-decoded codes, negative = escape), 0 = empty.</summary>
+    local procedure DecodeGlobal(D: Integer; K: Integer)
+    var
+        B: Byte;
+        I: Integer;
+        Last: Integer;
+        DBase: Integer;
+        DCount: Integer;
+        Code: Integer;
+        Pos: Integer;
+        IsText: Boolean;
+        Wide: Boolean;
+        DictCodeErr: Label 'Archive dictionary code %1 above its %2 entries (field %3).', Comment = 'Code de dictionnaire d''archive %1 supérieur à ses %2 entrées (champ %3).';
+    begin
+        I := (D - 1) * 256;
+        Last := I + K;
+        DBase := SlotBase[D];
+        DCount := SlotDictCount[D];
+        IsText := SlotKind[D] = 9;
+        Wide := SlotGlobalSize[D] = 4;
+        Pos := SlotCodeBase[D] + SlotCodePos[D];
+        while I < Last do begin
+            I += 1;
+            if Wide then begin
+                Pos += 1;
+                Code := ChunkCodes.Get(Pos);
+            end else begin
+                SlotIn[D].Read(B);
+                Code := B;
+                if Code = 255 then
+                    Code := -1;
+            end;
+            if Code > 0 then begin
+                if Code > DCount then
+                    Error(DictCodeErr, Code, DCount, SlotField[D]);
+                if IsText then
+                    BatText[I] := DictFlat.Get(DBase + Code)
+                else
+                    BatBig[I] := IntDictFlat.Get(DBase + Code);
+            end else
+                if Code = 0 then begin
+                    if IsText then
+                        BatText[I] := ''
+                    else
+                        BatBig[I] := 0;
+                end else
+                    if IsText then
+                        SlotAux[D].Read(BatText[I])
+                    else begin
+                        SlotAux[D].Read(Code);
+                        BatBig[I] := Code;
+                    end;
+        end;
+        if Wide then
+            SlotCodePos[D] += K;
+    end;
+
+    /// <summary>tabledict (CARC.md §6.8) : varint code into the entries of the field's chain state, 0 = empty.</summary>
+    local procedure DecodeTableDict(D: Integer; K: Integer)
+    var
+        Entries: List of [Text];
+        B: Byte;
+        I: Integer;
+        Last: Integer;
+        Code: Integer;
+        Mul: Integer;
+    begin
+        I := (D - 1) * 256;
+        Last := I + K;
+        Entries := TableDictEntries.Get(SlotBase[D]);
+        while I < Last do begin
+            I += 1;
+            SlotIn[D].Read(B);
+            Code := B mod 128;
+            if B >= 128 then begin
+                Mul := 128;
+                repeat
+                    SlotIn[D].Read(B);
+                    Code += (B mod 128) * Mul;
+                    if B >= 128 then
+                        Mul *= 128;
+                until B < 128;
+            end;
+            if Code = 0 then
+                BatText[I] := ''
+            else
+                BatText[I] := Entries.Get(Code);
+        end;
+    end;
+    #endregion
+
+    #region Table dictionaries
+    /// <summary>
+    /// tabledict (CARC.md §6.8) : applies the chunk header to the state of the field's chain and returns the state index.
+    /// The AL export resets every chunk ; an archive carrying a chain over is replayed from the chain start when this
+    /// thread did not decode the previous chunk itself (chunks of a table are spread over the import threads).
+    /// </summary>
+    local procedure TableDictState(var ArchiveFile: Record "TOO Pipou Archive Files"; FieldNo: Integer; var InS: InStream) StateIdx: Integer
+    var
+        H: BigInteger;
+        StateKey: Text;
+        OutOfStepErr: Label 'Chunk "%1", field %2 : table dictionary out of step (%3 entries held, the chunk expects %4).', Comment = 'Bloc "%1", champ %2 : dictionnaire de table désynchronisé (%3 entrées, le bloc en attend %4).';
+    begin
+        StateKey := Format(ArchiveFile."Table ID") + '|' + Format(FieldNo);
+        if not TableDictIdx.Get(StateKey, StateIdx) then begin
+            TableDictEntries.Add(NewTextList());
+            StateIdx := TableDictEntries.Count();
+            TableDictIdx.Set(StateKey, StateIdx);
+            TableDictLastChunk.Add(0);
+        end;
+        H := Codec.ReadUVarint(InS);
+        // Reset bit, or a writer holding no entry (a new chain) : the state starts empty
+        if (H mod 2 = 1) or (H div 2 = 0) then
+            TableDictEntries.Set(StateIdx, NewTextList())
+        else
+            if TableDictLastChunk.Get(StateIdx) <> ArchiveFile."Chunk No." - 1 then
+                ReplayChain(ArchiveFile, FieldNo, StateIdx);
+        if H div 2 <> TableDictEntries.Get(StateIdx).Count() then
+            Error(OutOfStepErr, ArchiveFile."File Name", FieldNo, TableDictEntries.Get(StateIdx).Count(), H div 2);
+        ReadTableDictEntries(InS, TableDictEntries.Get(StateIdx));
+        TableDictLastChunk.Set(StateIdx, ArchiveFile."Chunk No.");
+    end;
+
+    local procedure ReadTableDictEntries(var InS: InStream; Entries: List of [Text])
+    var
+        E: Integer;
+        I: Integer;
+    begin
+        // Raw stream : varints >= 128 around the entries, the UTF-8 is decoded by the codec
+        E := Codec.ReadUVarint(InS);
+        for I := 1 to E do
+            Entries.Add(Codec.ReadUtf8Z(InS));
+    end;
+
+    /// <summary>Rebuilds a chain state from the chain's first chunk up to the one before the current (headers only).</summary>
+    local procedure ReplayChain(var ArchiveFile: Record "TOO Pipou Archive Files"; FieldNo: Integer; StateIdx: Integer)
+    var
+        Chain: Record "TOO Pipou Archive Files";
+        Prev: Record "TOO Pipou Archive Files";
+        ReplayStore: Codeunit "TOO CARC colstore Mgt.";
+        ColBlob: Codeunit "Temp Blob";
+        InS: InStream;
+        Skip: Byte;
+        ChainStart: Integer;
+        ChunkNo: Integer;
+        Col: Integer;
+        H: BigInteger;
+        R: Integer;
+    begin
+        TableDictEntries.Set(StateIdx, NewTextList());
+        // Chain start : walk back while the previous chunk holds the same single company
+        ChainStart := ArchiveFile."Chunk No.";
+        Chain := ArchiveFile;
+        while FindChunk(Chain, ChainStart - 1, Prev) and ContinuesChunk(Prev, Chain) do begin
+            ChainStart -= 1;
+            Chain := Prev;
+        end;
+        for ChunkNo := ChainStart to ArchiveFile."Chunk No." - 1 do
+            if FindChunk(ArchiveFile, ChunkNo, Chain) then begin
+                Clear(ReplayStore);
+                ReplayStore.OpenColStore(Chain);
+                Col := ReplayStore.ColumnIndexOf(FieldNo);
+                if Col <> 0 then begin
+                    ReplayStore.GetColumnBlob(Col, ColBlob);
+                    ColBlob.CreateInStream(InS); // raw, as the slot streams
+                    if ReplayStore.ColumnSameAs(Col) <> 0 then
+                        for R := 1 to ReplayStore.RowCount() do
+                            InS.Read(Skip);
+                    H := Codec.ReadUVarint(InS);
+                    if H mod 2 = 1 then
+                        TableDictEntries.Set(StateIdx, NewTextList());
+                    ReadTableDictEntries(InS, TableDictEntries.Get(StateIdx));
+                end;
+            end;
+    end;
+
+    local procedure FindChunk(var Any: Record "TOO Pipou Archive Files"; ChunkNo: Integer; var Found: Record "TOO Pipou Archive Files"): Boolean
+    begin
+        if ChunkNo < 1 then
+            exit(false);
+        Found.Reset();
+        Found.SetRange("Archive Name", Any."Archive Name");
+        Found.SetRange("Archive ID", Any."Archive ID");
+        Found.SetRange("Table ID", Any."Table ID");
+        Found.SetRange("Chunk No.", ChunkNo);
+        exit(Found.FindFirst());
+    end;
+
+    /// <summary>CARC.md §3.4 : both chunks hold one and the same company.</summary>
+    local procedure ContinuesChunk(var Prev: Record "TOO Pipou Archive Files"; var Cur: Record "TOO Pipou Archive Files"): Boolean
+    begin
+        if (Prev."Entity Runs".Contains(';')) or (Cur."Entity Runs".Contains(';')) then
+            exit(false);
+        exit(Prev."Entity Runs".Split(':').Get(1) = Cur."Entity Runs".Split(':').Get(1));
+    end;
+
+    local procedure NewTextList(): List of [Text]
+    begin
     end;
     #endregion
 
@@ -1459,13 +1533,15 @@ tabledata "Workflow Step Argument Archive" = rimd,
         end;
     end;
 
-    local procedure UpdateThreadProgress(var Thread: Record "TOO Pipou Thread"; CurrTableName: Text[30]; CurrFileName: Text[150]; CurrFileProgg: Integer; ProceedRecs: Integer)
+    local procedure UpdateThreadProgress(var Thread: Record "TOO Pipou Thread"; CurrTableName: Text; CurrFileName: Text[150]; CurrFileProgg: Integer; ProceedRecs: Integer)
     begin
         Thread.Status := Thread.Status::"Importing Data";
-        Thread."Current Table" := CurrTableName;
+        Thread."Current Table" := CopyStr(CurrTableName, 1, MaxStrLen(Thread."Current Table"));
         Thread."Current File" := CurrFileName;
         Thread."Current File Progress %" := CurrFileProgg;
         Thread."Total Rec. Proceed" := ProceedRecs;
+        Thread."Weight Proceed" := TotalProceedWeight;
+        Thread."Cost Proceed" := TotalProceedCost;
         Thread.Modify();
         Commit();
     end;
@@ -1483,504 +1559,225 @@ tabledata "Workflow Step Argument Archive" = rimd,
         RecRef.Insert(false);
     end;
 
-    local procedure Min(Val1: BigInteger; Val2: BigInteger): BigInteger
-    begin
-        if Val1 > Val2 then
-            exit(Val2)
-        else
-            exit(Val1);
-    end;
-
+    #region Users and rights
+    /// <summary>
+    /// Users and their rights are shared by every company and never emptied : each row is merged into the existing ones.
+    /// User, User Personalization, Tenant Permission : the archive wins (existing row overwritten). User Property (password
+    /// hashes), Access Control, Tenant Permission Set : existing row kept, missing one added. The user running the import
+    /// is never touched. A user already known here under another security ID (same User Name) keeps its ID : the rows of
+    /// the tables keyed by user are moved to it. Company of the rights : exported company renamed to the destination one.
+    /// </summary>
+    local procedure WriteUserRow(var RecRef: RecordRef; var ArchiveFile: Record "TOO Pipou Archive Files")
+    var
+        AccessControl: Record "Access Control";
+        User: Record User;
+        UserPers: Record "User Personalization";
 #if ONPREM
-    #region SQLOpen
-    procedure SQLOpen(OpenTableID: Integer; FromCompanyName: Text)
-    var
-        AllObj: Record AllObj;
-        Fields: Record Field;
-        PublishedApp: Record "Published Application";
-        TableOriginalApp: Record "Published Application";
-        SourceTableName: Text;
-    begin
-        SQLBulkmporterHelper := SQLBulkmporterHelper.BulkImporterExt();
-        RowOpened := false;
-        TableMeta.Get(OpenTableID);
-        AllObj.Get(AllObj."Object Type"::Table, OpenTableID);
-        TableOriginalApp.Get(AllObj."App Runtime Package ID");
-        SQLFilter := '';
-        SQLSelect := '';
-        TableCompanyName := FromCompanyName;
-        NoColumns := 0;
-        Clear(ListOfFieldInTableExt);
-        Clear(ListOfFieldInTableExtAppID);
-        Clear(ListOfSQLField);
-
-        // Get SQL Table Name
-        SourceTableName := SQLEscapeChar(TableMeta.Name);
-        if TableMeta.DataPerCompany then
-            BaseTableSQLName := StrSubstNo('%1$%2$%3', TableCompanyName, SourceTableName, DelChr(TableOriginalApp.ID, '=', '{}').ToLower())
-        else
-            BaseTableSQLName := StrSubstNo('%1$%2', SourceTableName, DelChr(TableOriginalApp.ID, '=', '{}').ToLower());
-        ExtTableSQLName := BaseTableSQLName + '$ext';
-
-        // Get list of fields stored in extension table
-        Fields.SetLoadFields("No.", "App Runtime Package ID");
-        Fields.SetRange(TableNo, OpenTableID);
-        Fields.SetRange(Class, Fields.Class::Normal);
-        Fields.SetFilter("App Runtime Package ID", '<>%1', EmptyGuid);
-        if Fields.FindSet() then
-            repeat
-                // Check that the field is from different App ID than base table (tableextension in the same project are stored in base table)
-                PublishedApp.SetLoadFields(ID);
-                PublishedApp.SetFilter(ID, '<>%1', TableOriginalApp.ID);
-                PublishedApp.SetRange("Runtime Package ID", Fields."App Runtime Package ID");
-                PublishedApp.SetRange(Installed, true);
-                if PublishedApp.FindFirst() then begin
-                    ListOfFieldInTableExt.Add(Fields."No.");
-                    ListOfFieldInTableExtAppID.Add(PublishedApp.ID);
-                end;
-            until Fields.Next() = 0;
-
-        // prepare first row
-        SQLBulkmporterHelper.BeginRow();
-        RowOpened := true;
-        RowColumns := 0;
-    end;
-    #endregion
-
-    #region Column
-    // Maps an AL field type to the DataTable type name understood by BulkImporterExt.
-    // Shared by SQLAddBulkColumn and SQLSetEmptyColumnDefaults so the column type and its empty default never diverge.
-    local procedure SQLColumnTypeName(FldType: FieldType): Text
-    begin
-        case FldType of
-            FldType::Text,
-            FldType::Code,
-            FldType::DateFormula:
-                exit('String');
-            FldType::Boolean,
-            FldType::Integer,
-            FldType::Option:
-                exit('Int32');
-            FldType::BigInteger,
-            FldType::Duration:
-                exit('Int64');
-            FldType::Decimal:
-                exit('Decimal');
-            FldType::Time,
-            FldType::Date,
-            FldType::DateTime:
-                exit('DateTime');
-            FldType::Guid,
-            FldType::Media,
-            FldType::MediaSet:
-                exit('GUID');
-            FldType::Blob:
-                exit('blob');
-            FldType::RecordId:
-                exit('varbinary'); // written as SQL binary by SQLAddBulkRecIDValueToSQLBin
-        // TableFilter type is in BC runtime dll
-        end;
-    end;
-
-    procedure SQLAddBulkColumn(FieldRef: FieldRef; IsPartOfPK: Boolean)
-    var
-        IndexOfFieldExt: Integer;
-        Type: Text;
-    begin
-        Type := SQLColumnTypeName(FieldRef.Type);
-        IndexOfFieldExt := ListOfFieldInTableExt.IndexOf(FieldRef.Number);
-        if IndexOfFieldExt > 0 then begin
-            SQLBulkmporterHelper.AddColumn(SQLEscapeChar(FieldRef.Name) + '$' + DelChr(ListOfFieldInTableExtAppID.Get(IndexOfFieldExt), '=', '{}').ToLower(), Type, IsPartOfPK);
-            ListOfSQLField.Add(SQLEscapeChar(FieldRef.Name) + '$' + DelChr(ListOfFieldInTableExtAppID.Get(IndexOfFieldExt), '=', '{}').ToLower() + ' : ' + Type);
-        end else begin
-            // System audit field are in SQl with starting '$' + lower case 's'
-            case FieldRef.Number of
-                2000000001:
-                    SQLBulkmporterHelper.AddColumn('$systemCreatedAt', 'DateTime', IsPartOfPK);
-                2000000002:
-                    SQLBulkmporterHelper.AddColumn('$systemCreatedBy', 'GUID', IsPartOfPK);
-                2000000003:
-                    SQLBulkmporterHelper.AddColumn('$systemModifiedAt', 'DateTime', IsPartOfPK);
-                2000000004:
-                    SQLBulkmporterHelper.AddColumn('$systemModifiedBy', 'GUID', IsPartOfPK);
-                else
-                    SQLBulkmporterHelper.AddColumn(SQLEscapeChar(FieldRef.Name), Type, IsPartOfPK);
-            end;
-            ListOfSQLField.Add(SQLEscapeChar(FieldRef.Name) + ' : ' + Type);
-        end;
-        NoColumns += 1;
-    end;
-
-    procedure SQLAddBulkColumnAudits()
-    begin
-        SQLBulkmporterHelper.AddColumn('$systemCreatedAt', 'DateTime');
-        SQLBulkmporterHelper.AddColumn('$systemCreatedBy', 'GUID');
-        SQLBulkmporterHelper.AddColumn('$systemModifiedAt', 'DateTime');
-        SQLBulkmporterHelper.AddColumn('$systemModifiedBy', 'GUID');
-    end;
-    #endregion
-
-    #region Add BIN Value
-    local procedure SQLAddBulkBlobValueFromBin(var InStr: InStream; ColumnZeroBaseIndex: Integer)
-    var
-        TempBlob: Codeunit "Temp Blob";
-        MemoryStream: DotNet MemoryStream;
-        BlobInStr: InStream;
-        Length: Integer;
-        OutStr: OutStream;
-    begin
-        // dot net bulk insert does not support stream, we need to convert it to Byte array
-        InStr.Read(Length);
-        if Length <= 0 then begin
-            // Empty blob : reuse the shared zero-length byte array
-            SQLBulkmporterHelper.AddRowValue(GlobEmptyBlobBytes, ColumnZeroBaseIndex);
-            exit;
-        end;
-        // 2. Copy exactly 'Length' bytes into TempBlob
-        TempBlob.CreateOutStream(OutStr);
-        CopyStream(OutStr, InStr, Length);
-
-        // 3. Copy the blob to dot net memory stream
-        TempBlob.CreateInStream(BlobInStr);
-        MemoryStream := MemoryStream.MemoryStream();
-        CopyStream(MemoryStream, BlobInStr);
-
-        // 4. Send Byte[] to bulk insert
-        SQLBulkmporterHelper.AddRowValueBlob(MemoryStream.ToArray(), ColumnZeroBaseIndex);
-    end;
-
-    local procedure SQLAddBulkMediaValueFromBin(var InStr: InStream; ColumnZeroBaseIndex: Integer)
-    var
-        Guid: Guid;
-        VariantVal: Variant;
-    begin
-        BlobMgt.ImportMediaBinary(Guid, InStr);
-        VariantVal := Guid;
-        SQLBulkmporterHelper.AddRowValue(VariantVal, ColumnZeroBaseIndex);
-    end;
-
-    local procedure SQLAddBulkMediaSetValueFromBin(var InStr: InStream; ColumnZeroBaseIndex: Integer)
-    var
-        Guid: Guid;
-        VariantVal: Variant;
-    begin
-        BlobMgt.ImportMediaSetBinary(Guid, InStr);
-        VariantVal := Guid;
-        SQLBulkmporterHelper.AddRowValue(VariantVal, ColumnZeroBaseIndex);
-    end;
-
-    local procedure SQLAddBulkRecIDValueToSQLBin(var RecID: RecordId)
-    var
-        TempBlob: Codeunit "Temp Blob";
-        MemoryStream: DotNet MemoryStream;
-        RecIDInStr: InStream;
-        RecIDOutStr: OutStream;
-    begin
-        Clear(TempBlob);
-        RecIDOutStr := TempBlob.CreateOutStream();
-        // Write RecordID to SQL binary format in outstream
-        RecordIDToSQLBinaryValue(RecID, RecIDOutStr);
-        // Convert Copy the Blob to MemoryStream
-        MemoryStream := MemoryStream.MemoryStream();
-        RecIDInStr := TempBlob.CreateInStream();
-        CopyStream(MemoryStream, RecIDInStr);
-        // Write Byte[] from MemmoryStream
-        SQLBulkmporterHelper.AddRowValue(MemoryStream.ToArray(), RowColumns);
-        MemoryStream.Dispose();
-    end;
-
-    local procedure RecordIDToSQLBinaryValue(RecID: RecordId; var OutStr: OutStream)
-    var
-        RecRef: RecordRef;
-        I: Integer;
-        PK: KeyRef;
-    begin
-        /*
-        Decompiled from Microsoft.Dynamics.Nav.Runtime.NavRecordID
-        [4 bytes]   TableNo (little-endian int32)
-        repeated:
-            [2 bytes]  NavType code (as unsigned short little-endian)
-            [N bytes]  Field value bytes (length depends on type)
-        [2 bytes]   Terminator = 00 00
-        */
-        if RecID = EmptyRecID then begin
-            // 0 int + ending double 0 byte = 6 bytes
-            OutStr.Write(I); // Zero table as int
-            OutStr.Write(ZeroByte);
-            OutStr.Write(ZeroByte);
-            exit;
-        end;
-
-        OutStr.Write(RecID.TableNo);
-        RecRef := RecID.GetRecord();
-        PK := RecRef.KeyIndex(1);
-        // Loop through the Record ID PK fields
-        for I := 1 to PK.FieldCount do begin
-            // Write each PK field type as NavType unsigned short
-            WriteUInt16LE(FieldTypeToNavType(PK.FieldIndex(I).Type), OutStr);
-            // Write value
-            case PK.FieldIndex(I).Type of
-                FieldType::Text,
-                FieldType::Code,
-                FieldType::DateFormula,
-                FieldType::Boolean,
-                FieldType::Integer,
-                FieldType::Option,
-                FieldType::Date,
-                FieldType::Time,
-                FieldType::Duration,
-                FieldType::BigInteger,
-                FieldType::Decimal,
-                FieldType::Guid,
-                FieldType::DateTime:
-                    OutStr.Write(PK.FieldIndex(I).Value);
-                FieldType::RecordId:
-                    begin
-                        EvalRecID := PK.FieldIndex(I).Value;
-                        RecordIDToSQLBinaryValue(EvalRecID, OutStr);
-                    end;
-            end;
-        end;
-        // Ending double 0 bytes
-        OutStr.Write(ZeroByte);
-        OutStr.Write(ZeroByte);
-    end;
-
-    local procedure FieldTypeToNavType(FieldType: FieldType) NavTypeValue: Integer
-    begin
-        // List decompiled from c# enum Microsoft.Dynamics.Nav.Types.NavType
-        // Seem to be NclType + 1
-        case FieldType of
-            FieldType::Integer:
-                NavTypeValue := 34560;
-            FieldType::Boolean:
-                NavTypeValue := 34048;
-            FieldType::Code:
-                NavTypeValue := 31490;
-            FieldType::Text:
-                NavTypeValue := 31489;
-            FieldType::Date:
-                NavTypeValue := 11776;
-            FieldType::Time:
-                NavTypeValue := 11777;
-            FieldType::Decimal:
-                NavTypeValue := 12800;
-            FieldType::Option:
-                NavTypeValue := 35584;
-            FieldType::DateFormula:
-                NavTypeValue := 11798;
-            FieldType::Guid:
-                NavTypeValue := 37120;
-            FieldType::BigInteger:
-                NavTypeValue := 36096;
-            FieldType::Duration:
-                NavTypeValue := 36864;
-            FieldType::DateTime:
-                NavTypeValue := 37376;
-            FieldType::Media:
-                NavTypeValue := 26208;
-            FieldType::MediaSet:
-                NavTypeValue := 26209;
-            FieldType::Blob:
-                NavTypeValue := 33794;
-            FieldType::RecordId:
-                NavTypeValue := 4989;
-            FieldType::TableFilter:
-                NavTypeValue := 4913;
-            else
-                Error('Unsupported NCL Field Type conversion : %1', FieldType);
-        end;
-    end;
-
-    local procedure WriteUInt16LE(Value: Integer; var OutStr: OutStream)
-    var
-        Hi: Byte;
-        Lo: Byte;
-    begin
-        // Value must be 0..65535
-        Lo := Value mod 256;
-        Hi := (Value div 256) mod 256;
-        OutStr.Write(Lo);
-        OutStr.Write(Hi);
-    end;
-    #endregion
-
-    #region Add FIELD Value
-    procedure SQLAddBulkRowValue(FieldValue: FieldRef)
-    var
-        BigInt: BigInteger;
-        Guid: Guid;
-        VariantVal: Variant;
-    begin
-        // Trnasform specific value for SQL interop
-        case FieldValue.Type of
-            // SQL datetime storage from date, time and datetime, require convert to utc+manualy empty date
-            FieldValue.Type::Date:
-                begin
-                    EvalDate := FieldValue.Value;
-                    if EvalDate = 0D then
-                        SQLBulkmporterHelper.AddRowValueALDate(0, 0, 0, RowColumns)
-                    else
-                        // EvalDate = ClosingDate(EvalDate) only for closing dates → flag stored as 23:59:59 in SQL
-                        SQLBulkmporterHelper.AddRowValueALDate(Date2DMY(EvalDate, 3), Date2DMY(EvalDate, 2), Date2DMY(EvalDate, 1), RowColumns, EvalDate = ClosingDate(EvalDate));
-                end;
-            FieldValue.Type::DateTime:
-                begin
-                    EvalDateTime := FieldValue.Value;
-                    SQLBulkmporterHelper.AddRowValue(EvalDateTime, RowColumns);
-                end;
-            FieldValue.Type::Time:
-                begin
-                    EvalTime := FieldValue.Value;
-                    if EvalTime = 0T then
-                        SQLBulkmporterHelper.AddRowValueALTime(0DT, RowColumns)
-                    else
-                        SQLBulkmporterHelper.AddRowValueALTime(CreateDateTime(DMY2Date(1, 1, 1753), EvalTime), RowColumns);
-                end;
-            FieldValue.Type::Duration:
-                begin
-                    BigInt := FieldValue.Value;
-                    SQLBulkmporterHelper.AddRowValue(BigInt, RowColumns);
-                end;
-            FieldValue.Type::Media,
-            FieldValue.Type::MediaSet:
-                begin
-                    Guid := FieldValue.Value;
-                    SQLBulkmporterHelper.AddRowValue(Guid, RowColumns);
-                end;
-            else begin
-                VariantVal := FieldValue.Value;
-                SQLBulkmporterHelper.AddRowValue(VariantVal, RowColumns);
-            end;
-        end;
-        RowColumns += 1;
-    end;
-    #endregion
-
-    #region Add BIN Value
-    local procedure AddBulkBlobValueFromBin(var InStr: InStream; ColumnZeroBaseIndex: Integer)
-    var
-        TempBlob: Codeunit "Temp Blob";
-        MemoryStream: DotNet MemoryStream;
-        BlobInStr: InStream;
-        Length: Integer;
-        OutStr: OutStream;
-    begin
-        // dot net bulk insert does not support stream, we need to convert it to Byte array
-        InStr.Read(Length);
-        if Length <= 0 then begin
-            // Empty blob : reuse the shared zero-length byte array
-            SQLBulkmporterHelper.AddRowValue(GlobEmptyBlobBytes, ColumnZeroBaseIndex);
-            exit;
-        end;
-        // 2. Copy exactly 'Length' bytes into TempBlob
-        TempBlob.CreateOutStream(OutStr);
-        CopyStream(OutStr, InStr, Length);
-
-        // 3. Copy the blob to dot net memory stream
-        TempBlob.CreateInStream(BlobInStr);
-        MemoryStream := MemoryStream.MemoryStream();
-        CopyStream(MemoryStream, BlobInStr);
-
-        // 4. Send Byte[] to bulk insert
-        SQLBulkmporterHelper.AddRowValueBlob(MemoryStream.ToArray(), ColumnZeroBaseIndex);
-    end;
-
-    local procedure AddBulkMediaValueFromBin(var InStr: InStream; ColumnZeroBaseIndex: Integer)
-    var
-        Guid: Guid;
-        VariantVal: Variant;
-    begin
-        BlogMgt.ImportMediaBinary(Guid, InStr);
-        VariantVal := Guid;
-        SQLBulkmporterHelper.AddRowValue(VariantVal, ColumnZeroBaseIndex);
-    end;
-
-    #region Send Bulk
-    [TryFunction]
-    procedure SQLCommitBulkInserts(UseTableLock: Boolean)
-    begin
-        // UseTableLock = false → per-row locks, lets several threads bulk-insert the same table at once
-        SQLBulkmporterHelper.WriteToServer(GetSqlConnectionString(), BaseTableSQLName, UseTableLock);
-    end;
-    #endregion
-
-    #region internal
-    local procedure SQLEscapeChar(InputName: Text) OutPut: Text
-    begin
-        OutPut := InputName
-                    .Replace('/', '_')
-                    .Replace('\', '_')
-                    .Replace('.', '_')
-                    .Replace('''', '_')
-                    .Replace('"', '_')
-                    .Replace('[', '_')
-                    .Replace(']', '_')
-                    .Replace('%', '_')
-    end;
-
-    local procedure GetSqlConnectionString(): Text
-    var
-        Sqlhelper: Codeunit "TOO SQL Helper";
-    begin
-        if ConnectionString = '' then
-            ConnectionString := Sqlhelper.GetSqlConnectionString(true);
-        exit(ConnectionString);
-    end;
-    #endregion
-    #endregion
+        UserProperty: Record "User Property";
 #endif
+        SidRef: FieldRef;
+        Overwrite: Boolean;
+        Replace: Boolean;
+        SkipCurrentUser: Boolean;
+        Sid: Guid;
+        UserName: Text;
+    begin
+        case RecRef.Number of
+            Database::User:
+                begin
+                    SidRef := RecRef.Field(User.FieldNo("User Security ID"));
+                    Sid := SidRef.Value;
+                    UserName := RecRef.Field(User.FieldNo("User Name")).Value;
+                    User.SetLoadFields("User Security ID");
+                    User.SetRange("User Name", UserName);
+                    if User.FindFirst() then
+                        if User."User Security ID" <> Sid then begin
+                            UserSidMap.Set(Sid, User."User Security ID");
+                            SidRef.Value := User."User Security ID";
+                        end;
+                    Overwrite := true;
+                    SkipCurrentUser := true;
+                end;
+#if ONPREM
+            Database::"User Property":
+                begin
+                    SidRef := RecRef.Field(UserProperty.FieldNo("User Security ID"));
+                    MapUserSid(SidRef);
+                    SkipCurrentUser := true;
+                end;
+#endif
+            Database::"User Personalization":
+                begin
+                    SidRef := RecRef.Field(UserPers.FieldNo("User SID"));
+                    MapUserSid(SidRef);
+                    RenameUserCompany(RecRef, UserPers.FieldNo(Company));
+                    Overwrite := true;
+                    SkipCurrentUser := true;
+                end;
+            Database::"Access Control":
+                begin
+                    SidRef := RecRef.Field(AccessControl.FieldNo("User Security ID"));
+                    MapUserSid(SidRef);
+                    RenameUserCompany(RecRef, AccessControl.FieldNo("Company Name"));
+                end;
+            Database::"Tenant Permission":
+                begin
+                    Overwrite := true;
+                    Replace := true; // security filter (TableFilter) : not copied field by field
+                end;
+        end;
+        if SkipCurrentUser then begin
+            Sid := SidRef.Value;
+            if Sid = UserSecurityId() then
+                exit;
+        end;
+
+        if UserExistingNo <> RecRef.Number then begin
+            if UserExistingNo <> 0 then
+                UserExistingRef.Close();
+            UserExistingRef.Open(RecRef.Number);
+            UserExistingNo := RecRef.Number;
+        end;
+        UserExistingRef.SetPosition(RecRef.GetPosition(false));
+        if not UserExistingRef.Find('=') then begin
+            if not TryInsertRecRef(RecRef) then
+                PipouMgt.LogInsertRecErrorMessage(ArchiveFile, RecRef.RecordId, GetLastErrorText());
+            exit;
+        end;
+        if Overwrite then
+            if not TryOverwriteRecRef(RecRef, UserExistingRef, Replace) then
+                PipouMgt.LogInsertRecErrorMessage(ArchiveFile, RecRef.RecordId, GetLastErrorText());
+    end;
+
+    local procedure MapUserSid(var SidRef: FieldRef)
+    var
+        Sid: Guid;
+        NewSid: Guid;
+    begin
+        if UserSidMap.Count() = 0 then
+            exit;
+        Sid := SidRef.Value;
+        if UserSidMap.Get(Sid, NewSid) then
+            SidRef.Value := NewSid;
+    end;
+
+    local procedure RenameUserCompany(var RecRef: RecordRef; CompanyFieldNo: Integer)
+    var
+        CompanyRef: FieldRef;
+        CompanyTxt: Text;
+    begin
+        if (UserSrcCompany = '') or (UserSrcCompany = UserDestCompany) then
+            exit;
+        CompanyRef := RecRef.Field(CompanyFieldNo);
+        CompanyTxt := CompanyRef.Value;
+        if CompanyTxt = UserSrcCompany then
+            CompanyRef.Value := UserDestCompany;
+    end;
+
+    /// <param name="Replace">Existing row deleted and the archive one inserted, instead of the matched fields copied over it.</param>
+    [TryFunction()]
+    local procedure TryOverwriteRecRef(var RecRef: RecordRef; var Existing: RecordRef; Replace: Boolean)
+    var
+        M: Integer;
+    begin
+        if Replace then begin
+            Existing.Delete(false);
+            RecRef.Insert(false);
+            exit;
+        end;
+        // Fields absent from the archive keep their current value
+        for M := 1 to MatchedCount do
+            Existing.Field(MFieldRef[M].Number).Value := MFieldRef[M].Value;
+        Existing.Modify(false);
+    end;
+    #endregion
 
     var
-        EvalInt: Integer;
-        EvalByte, ZeroByte : Byte;
-        TotalProceedRec: Integer;
-        EvalGuid: Guid;
-        TextData: Text;
-        EvalRecID: RecordId;
-        EvalDateFormula: DateFormula;
-        EvalDuration: Duration;
-        LastThreadUpdateDT: DateTime;
-        EvalBigInt: BigInteger;
-        EvalDec: Decimal;
-        EvalOption: Option;
-        EvalDateTime: DateTime;
-        EvalDate: Date;
-        EvalTime: Time;
-        PipouMgt: Codeunit "TOO Pipou Mgt.";
-        ColStoreMgt: Codeunit "TOO Pipou colstore Mgt.";
-        AdvCompress: Codeunit "TOO Advanced Compression Mgt.";
-        BlobMgt: Codeunit "TOO Pipou Blob Mgt.";
-        // Options :
-        IgnoreContatcBusRelation: Boolean;
-        IgnoreArchives: Boolean;
-        IgnoreLogsNBuffers: Boolean;
-        MatchedDataColInStream: array[512] of InStream;
-        // FK dictionaries loaded by this thread : every parent shares one flat list, looked up by base offset + ordinal.
-        // Eager load, roughly 150-250 MB per million entries per thread (threads do not share memory).
         ArchiveDict: Record "TOO Pipou Archive Dict.";
+        ThreadsMgt: Codeunit "TOO Pipou Threads Mgt.";
+        PipouMgt: Codeunit "TOO Pipou Mgt.";
+        ColStoreMgt: Codeunit "TOO CARC colstore Mgt.";
+        BlobMgt: Codeunit "TOO CARC Blob Mgt.";
+        Codec: Codeunit "TOO CARC Codec";
+        SlotBlob: array[500] of Codeunit "Temp Blob";      // column bytes as extracted
+        SlotOwnBlob: array[500] of Codeunit "Temp Blob";   // sameAs : the own values after the flag bytes
+        SlotMainBlob: array[500] of Codeunit "Temp Blob";  // codes / first plane, split out of a multi region column
+        SlotAuxBlob: array[500] of Codeunit "Temp Blob";   // escapes / second plane
+        SlotFlagBlob: array[500] of Codeunit "Temp Blob";  // sameAs flags
+        EvalDateFormula: DateFormula;
+        UserExistingRef: RecordRef;
+        MFieldRef: array[500] of FieldRef;
+        // Users and rights merge (WriteUserRow) : archive user security ID -> the one of the same user in this database
+        UserSidMap: Dictionary of [Guid, Guid];
+        UserExistingNo: Integer;
+        UserSrcCompany: Text;
+        UserDestCompany: Text;
+        TotalProceedRec: Integer;
+        // Progress in field values (records x fields), see ImportFiles
+        TotalProceedWeight: BigInteger;
+        ChunkWeightDone: BigInteger;
+        RowWeight: Integer;
+        TotalProceedCost: BigInteger;
+        ChunkCostDone: BigInteger;
+        RowCost: Integer;
+        RowFixedCost: Integer;
+        KeyWeightCache: Dictionary of [Integer, Integer];
+        LastThreadUpdateDT: DateTime;
+        // Matched fields of the chunk : destination field, its archive field and decoder slot
+        MatchedCount: Integer;
+        MType: array[500] of FieldType;
+        MSrcField: array[500] of Integer;
+        MLen: array[500] of Integer;
+        MSlot: array[500] of Integer;
+        // Decoder slots of the chunk (CARC columns being decoded), creation order = decode order
+        ChunkRows: Integer;
+        SlotCount: Integer;
+        SlotField: array[500] of Integer;
+        SlotKind: array[500] of Integer;
+        SlotCodec: array[500] of Integer;
+        SlotSame: array[500] of Integer;
+        SlotDiff: array[500] of Integer;
+        SlotMatched: array[500] of Integer;
+        SlotBase: array[500] of Integer;       // offset of the slot's entries in ChunkTexts / ChunkInts / DictFlat / IntDictFlat, or its tabledict state
+        SlotDictCount: array[500] of Integer;
+        SlotGlobalSize: array[500] of Integer;
+        SlotCodeBase: array[500] of Integer;   // global size 4 : offset of the slot's codes in ChunkCodes
+        SlotCodePos: array[500] of Integer;
+        SlotPrevBig: array[500] of BigInteger;
+        SlotPrevText: array[500] of Text;
+        SlotPrevAscii: array[500] of Integer;  // front : leading characters of SlotPrevText known to be ASCII
+        SlotIn: array[500] of InStream;        // main stream of the slot
+        SlotAux: array[500] of InStream;       // escapes, or the ms plane of a datetime
+        SlotFlags: array[500] of InStream;     // sameAs flags
+        SlotStore: array[500] of Integer;      // batch array of the slot's kind : 1 BatBig, 2 BatDec, 3 BatText, 4 BatGuid, 0 none (blob, ref)
+        // Decoded values of the current batch (<= 256 rows) : slot D, row R of the batch at (D - 1) x 256 + R
+        BatBig: array[128000] of BigInteger;   // bool, i32, i64, date p, time p, datetime v
+        BatDec: array[128000] of Decimal;
+        BatText: array[128000] of Text;
+        BatGuid: array[128000] of Guid;
+        BatFlag: array[256] of Integer;        // sameAs flags of the slot being decoded
+        MAct: array[500] of Integer;           // matched field : action of InsertBatch
+        MBase: array[500] of Integer;          // matched field : offset of its slot in the batch arrays
+        P10: array[29] of Decimal;             // P10[S + 1] = 10^S, exact (Power goes through floating point)
+        P10Ready: Boolean;
+        ChunkTexts: List of [Text];            // dict codec entries of the chunk
+        ChunkInts: List of [Integer];
+        ChunkCodes: List of [Integer];         // global size 4 codes of the chunk
+        // Archive dictionaries loaded by this thread : one flat list each, looked up by base offset + code
         DictFlat: List of [Text];
         DictBaseByName: Dictionary of [Text, Integer];
-        EvalDataText: Text;
-        GenericMediaCount: Integer;
-        GenericMediaI: Integer;
-#if ONPREM
-        TableMeta: Record "Table Metadata";
-        RowOpened: Boolean;
-        NoColumns, RowColumns : Integer;
-        BaseTableSQLName, ConnectionString, ExtTableSQLName, SQLFilter, SQLSelect, TableCompanyName : Text;
-        SQLBulkmporterHelper: DotNet TOOSQLBulkImporterExt;
-        EmptyGuid: Guid;
-        BlogMgt: Codeunit "TOO Pipou Blob Mgt.";
-        ListOfFieldInTableExtAppID: List of [Guid];
-        ListOfFieldInTableExt: List of [Integer];
-        ListOfSQLField: List of [Text];
-        EmptyRecID: RecordId;
-        VariantVal: Variant;
-        GlobEmptyBlobBytes: DotNet Array; // System.Array
-        GlobDotNetType: DotNet Type; // System.Type
-        ErrColMisMatch: Label 'The number of values passed is different than the column definition.';
-        ExtraFieldRefType: array[500] of FieldType; // FieldRef.Type per extra (not in archive) column
-    //SQLHelper: Codeunit "TOO SQL Helper Bulk Insert";
-#endif
+        IntDictFlat: List of [Integer];
+        IntDictBaseByName: Dictionary of [Text, Integer];
+        // tabledict chain states of this thread, by "table|field"
+        TableDictIdx: Dictionary of [Text, Integer];
+        TableDictEntries: List of [List of [Text]];
+        TableDictLastChunk: List of [Integer];
+        EvalInt: Integer;
+        EvalDec: Decimal;
+        EvalOption: Option;
+        EvalDuration: Duration;
+        EvalDate: Date;
+        EvalTime: Time;
+        EvalDateTime: DateTime;
+        ImportBaseDT: DateTime; // datetime v base (CARC.md §5), set once per thread
 }

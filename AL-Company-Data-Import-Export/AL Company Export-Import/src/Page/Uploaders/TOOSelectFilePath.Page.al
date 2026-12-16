@@ -2,7 +2,7 @@
 page 51013 "TOO Select File Path"
 {
     ApplicationArea = All;
-    Caption = 'Choose a file path';
+    Caption = 'Choose a file path', Comment = 'Choisissez un chemin d’accès au fichier';
     PageType = Card;
 
     layout
@@ -15,7 +15,8 @@ page 51013 "TOO Select File Path"
 
                 field(FilePath; FilePath)
                 {
-                    Caption = 'File Name';
+                    Caption = 'File Name', Comment = 'Nom du fichier';
+                    ToolTip = 'Specifies the name of the selected file.', Comment = 'Spécifie le nom du fichier sélectionné.';
                     ApplicationArea = All;
 
                     trigger OnValidate()
@@ -33,7 +34,8 @@ page 51013 "TOO Select File Path"
 
                 field(FileSize; FileSize)
                 {
-                    Caption = 'File Size';
+                    Caption = 'File Size', Comment = 'Taille fichier';
+                    ToolTip = 'Shows the size of the selected file.', Comment = 'Affiche la taille du fichier sélectionné.';
                     Editable = false;
                     ApplicationArea = All;
                 }

@@ -32,19 +32,34 @@ codeunit 51014 "TOO Pipou Import Multithreads"
         ErrorThrown: Boolean;
         StartDT: DateTime;
         GlobalProgress: Decimal;
-        RemProgress: Decimal;
         TotFileSize: Decimal;
         Win: Dialog;
         ElapsedTime: Duration;
         RemDuration: Duration;
         ArchTotalRecToImport: Integer;
-        DataProceed: Integer;
         RecProceed: Integer;
         SessionID: Integer;
-        Progress: Label 'Importing Data to company #1####\-\Elapsed time : #2########\ Estimated duration : #3#######\-\Global progression :\#4#########\Records : #6######\-\#7######\-\#8######\-\#9######\-\#10######\-\#11######\-\#12######';
+        ProgressMsg: Label 'Importing Data to company #1####\-\Elapsed time : #2########\ Estimated duration : #3#######\-\Global progression :\#4#########\Data (MB) : #5########\Records : #6######\-\#7######\-\#8######\-\#9######\-\#10######\-\#11######\-\#12######', Comment = 'Importation des données vers la société #1####\-\Temps écoulé : #2########\ Durée estimée : #3#######\-\Progression globale :\#4#########\Données (Mo) : #5########\Enregistrements : #6######\-\#7######\-\#8######\-\#9######\-\#10######\-\#11######\-\#12######';
         ErrorCallStack, ErrorMessage : Text;
         ThreadTxt: Text;
+#if ONPREM
+        NativeBridge: Codeunit "TOO Pipou Native Bridge";
+#endif
     begin
+#if ONPREM
+        // SQL bulk : the native engine loads the application tables, the AL import below takes what is left
+        // (system tables such as the tenant media, chunks the native run could not load)
+        if Archive."Import Use SQL Bulk" then begin
+            if NativeBridge.HasNativeTables(Archive) then
+                NativeBridge.RunImport(Archive, Foreground);
+            Archive.Get(Archive."Archive Name", Archive."Archive ID");
+            if not HasPendingFiles(Archive) then
+                exit;
+            Archive."Process Status" := Archive."Process Status"::" ";
+            Archive.Modify();
+            Commit();
+        end;
+#endif
         ThreadHelper.CheckThreadsRunning();
 
         // Verify Archive
@@ -115,14 +130,12 @@ codeunit 51014 "TOO Pipou Import Multithreads"
             StartDT := CurrentDateTime;
 
             // Monitor thread until all data proceed
-            Win.Open(Progress);
+            Win.Open(ProgressMsg);
             Win.Update(1, Archive."Exported From Company");
-            DataProceed := 0;
             while (not AllThreadCompleted) do begin
                 Sleep(900);
 
                 AllThreadCompleted := true; // false if any thread not completed
-                DataProceed := 0;
                 RecProceed := 0;
                 TotFileSize := 0;
 
@@ -167,8 +180,19 @@ codeunit 51014 "TOO Pipou Import Multithreads"
                         ThrowError(Archive, ErrorMessage, ErrorCallStack);
                 end;
 
-                // Global progression
-                GlobalProgress := (RecProceed / ArchTotalRecToImport);
+                // Global progression : in bytes of the decoded chunks (counted by the AL import), a table of long texts
+                // or blobs weighs what it carries. Records when no weight is counted.
+                Thread.Reset();
+                Thread.SetRange("Archive ID", Archive."Archive ID");
+                Thread.CalcSums("Weight Proceed", "Weight To Process", "Cost Proceed", "Cost To Process");
+                if Thread."Weight To Process" > 0 then begin
+                    GlobalProgress := Thread."Weight Proceed" / Thread."Weight To Process";
+                    Win.Update(5, Format(Thread."Weight Proceed" div 1048576) + ' / ' + Format(Thread."Weight To Process" div 1048576));
+                end else
+                    if ArchTotalRecToImport > 0 then
+                        GlobalProgress := RecProceed / ArchTotalRecToImport
+                    else
+                        GlobalProgress := 0;
                 Win.Update(4, PipouMgt.ProgressBar(GlobalProgress));
                 Win.Update(6, Format(RecProceed) + ' / ' + Format(Archive."Total Records"));
 
@@ -176,11 +200,8 @@ codeunit 51014 "TOO Pipou Import Multithreads"
                 ElapsedTime := Round(CurrentDateTime - StartDT, 1000);
                 Win.Update(2, ElapsedTime);
                 // Estimate remaining (after 0.5% progress)
-                if (GlobalProgress >= 0.005) and (ArchTotalRecToImport > 0) then begin
-                    // multiply elapsed time by remaining % progression (if 25% = x3, 50% = x1, if 75% = x0.33)
-                    RemProgress := (1 - GlobalProgress) / GlobalProgress;
-                    // round by 10s
-                    RemDuration := Round(ElapsedTime * RemProgress + 5000, 10000, '>');
+                if GlobalProgress >= 0.005 then begin
+                    RemDuration := ThreadHelper.EstRemainingDuration(ElapsedTime, GlobalProgress, Thread."Cost Proceed", Thread."Cost To Process");
                     Win.Update(3, RemDuration);
                 end;
             end;
@@ -192,7 +213,7 @@ codeunit 51014 "TOO Pipou Import Multithreads"
     var
         ActiveSession: Record "Active Session";
         Thread: Record "TOO Pipou Thread";
-        ThreadErrLbl: Label '%1\-\CallStack:\%2', Comment = '%1 = error message, %2 = call stack';
+        ErrorWithStackErr: Label '%1\-\CallStack:\%2', Locked = true;
     begin
         // Kill all other threads
         Thread.SetRange("Archive ID", Archive."Archive ID");
@@ -209,8 +230,21 @@ codeunit 51014 "TOO Pipou Import Multithreads"
         Archive."Process Status" := Archive."Process Status"::" ";
         Archive.Modify();
         Commit();
-        Error(ThreadErrLbl, Msg, CallStack);
+        Error(ErrorWithStackErr, Msg, CallStack);
     end;
+
+#if ONPREM
+    local procedure HasPendingFiles(var Archive: Record "TOO Pipou Archive"): Boolean
+    var
+        ArchiveFiles: Record "TOO Pipou Archive Files";
+    begin
+        ArchiveFiles.SetRange("Archive ID", Archive."Archive ID");
+        ArchiveFiles.SetRange(Imported, false);
+        ArchiveFiles.SetRange("Table Selected For Import", true);
+        ArchiveFiles.SetFilter("Matched Table ID", '<>0');
+        exit(not ArchiveFiles.IsEmpty());
+    end;
+#endif
 
     local procedure CalcArchiveTotalRecToImport(var Archive: Record "TOO Pipou Archive") TotalRec: Integer
     var

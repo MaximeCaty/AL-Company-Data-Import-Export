@@ -8,11 +8,42 @@ codeunit 51007 "TOO Pipou Import Events"
     SingleInstance = true;
 
     var
+        ApiUpdateRefFields: Codeunit "API - Update Referenced Fields";
+        DisableAggregateUpdate: Codeunit "Disable Aggregate Table Update";
         CurrentTableNo: Integer;
+        ApiRefFieldsWasBound: Boolean;
+        AggregateUpdateBound: Boolean;
 
     procedure SetCurrentTableNo(TableNo: Integer)
     begin
         CurrentTableNo := TableNo;
+    end;
+
+    /// <summary>
+    /// Standard subscribers that still run on Insert(false) and cannot be answered by an IsHandled event, switched off
+    /// for the session during the import (measured 2026-11-27, Purch. Rcpt. Line : one SELECT of the header per row) :
+    /// - "API - Update Referenced Fields" (manual, single instance : this variable is the session's instance) rewrites the
+    ///   referenced IDs (Document Id, Customer Id...) on every insert from a lookup in the CURRENT company, not the
+    ///   destination one : the archive already holds the right values ;
+    /// - the API aggregate tables (Sales Invoice Entity Aggregate...) : "Disable Aggregate Table Update" bound with all
+    ///   records disabled.
+    /// </summary>
+    procedure SuspendStandardSubscribers()
+    begin
+        ApiRefFieldsWasBound := UnbindSubscription(ApiUpdateRefFields);
+        DisableAggregateUpdate.SetDisableAllRecords(true);
+        AggregateUpdateBound := BindSubscription(DisableAggregateUpdate);
+    end;
+
+    /// <summary>Back to the state found by SuspendStandardSubscribers (a single thread import runs in the user's session).</summary>
+    procedure ResumeStandardSubscribers()
+    begin
+        if AggregateUpdateBound then
+            if UnbindSubscription(DisableAggregateUpdate) then;
+        AggregateUpdateBound := false;
+        if ApiRefFieldsWasBound then
+            if BindSubscription(ApiUpdateRefFields) then;
+        ApiRefFieldsWasBound := false;
     end;
 
     [EventSubscriber(ObjectType::Codeunit, Codeunit::"Change Log Management", OnBeforeLogInsertion, '', false, false)]

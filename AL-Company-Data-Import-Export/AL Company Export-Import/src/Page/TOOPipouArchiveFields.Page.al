@@ -1,7 +1,7 @@
 page 51010 "TOO Pipou Archive Fields"
 {
     ApplicationArea = All;
-    Caption = 'Pipou Archive Tables Fields';
+    Caption = 'Pipou Archive Tables Fields', Comment = 'Champs de tables archive Pipou';
     DeleteAllowed = false;
     InsertAllowed = false;
     PageType = List;
@@ -33,7 +33,11 @@ page 51010 "TOO Pipou Archive Fields"
                 {
                     Editable = false;
                 }
-                field("Empty In Chunks List"; Rec."Empty In Chunks List")
+                field(Kind; Rec.Kind)
+                {
+                    Editable = false;
+                }
+                field(Masked; Rec.Masked)
                 {
                     Editable = false;
                 }
@@ -47,7 +51,8 @@ page 51010 "TOO Pipou Archive Fields"
                 }
                 field(MissingMatch; MatchSymbol)
                 {
-                    Caption = 'Match';
+                    Caption = 'Match', Comment = 'Correspondance';
+                    ToolTip = 'Indicates whether the archived field matches a field of the current table definition: a check mark for a match, a no-entry sign for a mismatch.', Comment = 'Indique si le champ archivé correspond à un champ de la définition actuelle de la table : une coche pour une correspondance, un sens interdit sinon.';
                     Editable = false;
                     Width = 2;
                 }

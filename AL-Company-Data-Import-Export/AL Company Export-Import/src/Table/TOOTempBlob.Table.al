@@ -9,8 +9,12 @@ table 51014 "TOO Temp Blob"
 
     fields
     {
-        field(1; "Primary Key"; Integer) { }
-        field(2; "Blob"; Blob) { }
+        field(1; "Primary Key"; Integer) {
+            ToolTip = 'Specifies the number that identifies this temporary record.', Comment = 'Spécifie le numéro qui identifie cet enregistrement temporaire.';
+        }
+        field(2; "Blob"; Blob) {
+            ToolTip = 'Contains the binary data held temporarily in this record.', Comment = 'Contient les données binaires conservées temporairement dans cet enregistrement.';
+        }
     }
     keys
     {

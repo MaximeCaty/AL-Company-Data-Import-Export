@@ -1,7 +1,7 @@
 page 51005 "TOO Pipou Archive Files"
 {
     ApplicationArea = All;
-    Caption = 'Company Archive Files';
+    Caption = 'Pipou Archive Files', Comment = 'Fichiers d’archive Pipou';
     Editable = false;
     PageType = List;
     SourceTable = "TOO Pipou Archive Files";
@@ -20,6 +20,9 @@ page 51005 "TOO Pipou Archive Files"
                 field("Number Of Recs"; Rec."Number Of Recs") { }
                 field("Chunk No."; Rec."Chunk No.") { }
                 field(Imported; Rec.Imported) { }
+                field("Affected Thread"; Rec."Affected Thread") { }
+                field("Import Started At"; Rec."Import Started At") { }
+                field("Import Duration (ms)"; Rec."Import Duration (ms)") { }
                 field("Column Storage"; Rec."Column Storage") { }
                 field("Compression Mode"; Rec."Compression Mode") { }
                 field("Comp. Ratio"; Rec."Comp. Ratio") { }
@@ -37,7 +40,8 @@ page 51005 "TOO Pipou Archive Files"
         {
             action(Download)
             {
-                Caption = 'Decompress & download file';
+                Caption = 'Decompress & download file', Comment = 'Décompresser et télécharger le fichier';
+                ToolTip = 'Decompress the selected file and download it to your computer.', Comment = 'Décompressez le fichier sélectionné et téléchargez-le sur votre ordinateur.';
                 Image = Download;
                 Promoted = true;
                 PromotedCategory = Process;

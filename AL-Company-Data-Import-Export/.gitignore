@@ -5,3 +5,8 @@ settings.json
 *.xlf
 AL Company Export-Import/*.app
 AL Company Export-Import/*.zip
+**/bin/
+**/obj/
+**/.vscode/.alcache/
+**/.altestrunner/
+AL Company Export-Import/.snapshots/

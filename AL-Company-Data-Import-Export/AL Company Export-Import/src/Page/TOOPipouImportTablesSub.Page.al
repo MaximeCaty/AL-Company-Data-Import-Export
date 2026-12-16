@@ -1,7 +1,7 @@
 page 51019 "TOO Pipou Import Tables Sub"
 {
     ApplicationArea = All;
-    Caption = 'Tables to Import';
+    Caption = 'Tables to Import', Comment = 'Tables à importer';
     DeleteAllowed = false;
     InsertAllowed = false;
     PageType = ListPart;
@@ -48,7 +48,8 @@ page 51019 "TOO Pipou Import Tables Sub"
         {
             action(ClearSelect)
             {
-                Caption = 'Clear Selection';
+                Caption = 'Clear Selection', Comment = 'Effacer la sélection';
+                ToolTip = 'Clear the selection of all tables of the archive so that none is imported.', Comment = 'Effacez la sélection de toutes les tables de l''archive afin qu''aucune ne soit importée.';
                 Image = ClearFilter;
 
                 trigger OnAction()
@@ -59,7 +60,8 @@ page 51019 "TOO Pipou Import Tables Sub"
             }
             action(SelectAll)
             {
-                Caption = 'Select All';
+                Caption = 'Select All', Comment = 'Sélectionner tout';
+                ToolTip = 'Select all tables of the archive for import.', Comment = 'Sélectionnez toutes les tables de l''archive pour l''import.';
                 Image = AllLines;
 
                 trigger OnAction()
@@ -70,7 +72,8 @@ page 51019 "TOO Pipou Import Tables Sub"
             }
             action(ExclArch)
             {
-                Caption = 'Exclude Archives';
+                Caption = 'Exclude Archives', Comment = 'Exclure les Archives';
+                ToolTip = 'Exclude the archive tables (workflow event archives, purchase and sales document archives) from the import selection.', Comment = 'Excluez les tables d''archives (archives d''événements de workflow, archives de documents d''achat et de vente) de la sélection d''import.';
                 Image = Archive;
 
                 trigger OnAction()
@@ -82,7 +85,8 @@ page 51019 "TOO Pipou Import Tables Sub"
             }
             action(ExclLogs)
             {
-                Caption = 'Exclude Log';
+                Caption = 'Exclude Log', Comment = 'Exclure les Logs';
+                ToolTip = 'Exclude the log tables from the import selection.', Comment = 'Excluez les tables de journaux de la sélection d''import.';
                 Image = Log;
 
                 trigger OnAction()

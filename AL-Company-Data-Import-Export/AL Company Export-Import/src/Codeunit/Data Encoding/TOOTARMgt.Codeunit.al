@@ -231,14 +231,15 @@ codeunit 51003 "TOO TAR Mgt."
         WriteZeros(PaddingSize);
     end;
 
-    procedure WriteTarEntry(FileContent: Text; EntryName: Text)
+    /// <summary>Text entry as UTF-8, no terminator (JSON manifests).</summary>
+    procedure WriteTarEntryUtf8(FileContent: Text; EntryName: Text)
     var
-        TempBlob: Codeunit "Temp Blob";
+        EntryBlob: Codeunit "Temp Blob";
         OutStr: OutStream;
     begin
-        OutStr := TempBlob.CreateOutStream();
-        OutStr.Write(FileContent);
-        WriteTarEntry(TempBlob.CreateInStream(), EntryName);
+        OutStr := EntryBlob.CreateOutStream(TextEncoding::UTF8);
+        OutStr.WriteText(FileContent);
+        WriteTarEntry(EntryBlob.CreateInStream(), EntryName);
     end;
 
     procedure SaveTarArchive(var OutStream: OutStream)
@@ -403,48 +404,6 @@ codeunit 51003 "TOO TAR Mgt."
         IsBase64Initialized := true;
     end;
 
-    local procedure EncodeBase64Block(var Buf: array[512] of Byte; Len: Integer): Text
-    var
-        B1, B2, B3 : Integer;
-        i, j : Integer;
-        Base64Text: Text;
-    begin
-        // Pure AL base64 encode of Buf[1..Len]; decoded back to raw bytes by "Base64 Convert" in one call
-        if not IsBase64Initialized then
-            InitializeBase64();
-        Base64Text := PadStr('', ((Len + 2) div 3) * 4, '='); // Preallocate, tail '=' = padding
-        i := 1;
-        j := 1;
-        while i + 2 <= Len do begin
-            B1 := Buf[i];
-            B2 := Buf[i + 1];
-            B3 := Buf[i + 2];
-            Base64Text[j] := Base64Alphabet[B1 div 4 + 1];
-            Base64Text[j + 1] := Base64Alphabet[(B1 mod 4) * 16 + B2 div 16 + 1];
-            Base64Text[j + 2] := Base64Alphabet[(B2 mod 16) * 4 + B3 div 64 + 1];
-            Base64Text[j + 3] := Base64Alphabet[B3 mod 64 + 1];
-            i += 3;
-            j += 4;
-        end;
-        case Len - i + 1 of
-            1:
-                begin
-                    B1 := Buf[i];
-                    Base64Text[j] := Base64Alphabet[B1 div 4 + 1];
-                    Base64Text[j + 1] := Base64Alphabet[(B1 mod 4) * 16 + 1];
-                end;
-            2:
-                begin
-                    B1 := Buf[i];
-                    B2 := Buf[i + 1];
-                    Base64Text[j] := Base64Alphabet[B1 div 4 + 1];
-                    Base64Text[j + 1] := Base64Alphabet[(B1 mod 4) * 16 + B2 div 16 + 1];
-                    Base64Text[j + 2] := Base64Alphabet[(B2 mod 16) * 4 + 1];
-                end;
-        end;
-        exit(Base64Text);
-    end;
-
     local procedure DecodeBase64Block(Base64Text: Text; var Header: array[512] of Byte)
     var
         C1, C2, C3, C4 : Integer;
@@ -525,7 +484,7 @@ codeunit 51003 "TOO TAR Mgt."
             Pos += 1;
             Octal[Pos] := Header[i];
         end;
-        Octal := Octal.Trim(); // Remove spaces
+        Octal := CopyStr(Octal.Trim(), 1, MaxStrLen(Octal)); // Remove spaces
         if Octal = '' then
             exit(0);
         // FromOctal(Octal) inlined  :

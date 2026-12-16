@@ -1,5 +1,6 @@
 enum 51003 "TOO Compression Algo."
 {
+    // CARC chunk codecs (CARC.md §1.2) + the two automatic choices of the export
     Extensible = true;
 
     value(0; None) { }
@@ -8,5 +9,4 @@ enum 51003 "TOO Compression Algo."
     value(4; libbsc) { }
     value(5; "Auto (On-Premise)") { }
     value(6; "Auto (Cloud)") { }
-    value(7; kanzi) { }
 }

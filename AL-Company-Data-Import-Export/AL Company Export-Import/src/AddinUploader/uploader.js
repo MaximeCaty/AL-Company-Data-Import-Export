@@ -1,54 +1,66 @@
-const textDecoder = new TextDecoder('iso-8859-1');  // Latin-1 = 1 octet = 1 char
+const invoke = (name, args) => new Promise(resolve =>
+    Microsoft.Dynamics.NAV.InvokeExtensibilityMethod(name, args, false, resolve));
 
-function arrayBufferToBinaryText(buffer) {
-    return textDecoder.decode(buffer, { stream: true });
+// Base64 natif via readAsDataURL (on retire le préfixe "data:...;base64,").
+// Base64 = 1.33x sur le fil sans échappement JSON ; l'ancien TextDecoder('iso-8859-1')
+// était en réalité windows-1252 (~2x sur le fil, octets 0x80-0x9F corrompus en '?' côté AL).
+const readChunkBase64 = (blob) => new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result.slice(reader.result.indexOf(',') + 1));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+});
+
+// Incrémenté à chaque upload et à chaque annulation : une boucle dont l'id n'est plus
+// le courant s'arrête (annulation depuis AL, ou nouvel upload après annulation).
+let currentUploadId = 0;
+
+// Zone de dépôt visible seulement hors upload. Pendant l'upload, AL affiche fichier/progression ;
+// on replie l'iframe au lieu de masquer le usercontrol côté AL (Visible = false détruirait
+// l'iframe, donc la boucle d'upload).
+function showDropZone(visible) {
+    const dropContainer = document.getElementById('dropcontainer');
+    if (dropContainer) dropContainer.style.display = visible ? '' : 'none';
+    try {
+        if (window.frameElement) window.frameElement.style.height = visible ? '' : '0px';
+    } catch (e) { /* ignore */ }
+    if (visible) {
+        const input = document.getElementById('uploadFile');
+        if (input) input.value = '';   // permet de re-sélectionner le même fichier
+    }
 }
 
 // Fonction principale pour uploader le fichier en chunks
-function uploadFileInChunks(file, chunkSize = 1024 * 1024 * 2) {  // default chunk size (2 MB)
-    const totalSize = file.size;
-    const fileName = file.name;
-    let offset = 0;
-    let chunkNumber = 0;
-
-    // Déclencher l'événement de démarrage en AL de manière asynchrone
-    Microsoft.Dynamics.NAV.InvokeExtensibilityMethod('StartUpload', [fileName, totalSize], false, () => {
-        // Succès : démarrer la lecture des chunks
-        readNextChunk();
-    }, (error) => {
-        Microsoft.Dynamics.NAV.InvokeExtensibilityMethod('UploadError', [error]);
-    });
-
-    const readNextChunk = () => {
-        if (offset < totalSize) {
-            const chunk = file.slice(offset, offset + chunkSize);
-            const reader = new FileReader();
-            reader.onload = (e) => {
-                const binaryText = arrayBufferToBinaryText(e.target.result);
-                // Send chunk to AL asynchronously
-                Microsoft.Dynamics.NAV.InvokeExtensibilityMethod('UploadChunk', [binaryText, chunkNumber], false, () => {
-                    // Sucess : go to next chunk
-                    chunkNumber++;
-                    offset += chunkSize;
-                    readNextChunk();
-                }, (error) => {
-                    Microsoft.Dynamics.NAV.InvokeExtensibilityMethod('UploadError', [error]);
-                });
-            };
-            reader.onerror = (e) => {
-                Microsoft.Dynamics.NAV.InvokeExtensibilityMethod('UploadError', [e.target.error]);
-            };
-            reader.readAsArrayBuffer(chunk);
-        } else {
-            // End of chunks : trigger the finish upload AL function
-            Microsoft.Dynamics.NAV.InvokeExtensibilityMethod('FinishUpload', [], false, () => {
-                // Optionnel : notifier la fin complète si besoin
-                console.log('File Upload finished sucessfully');
-            }, (error) => {
-                Microsoft.Dynamics.NAV.InvokeExtensibilityMethod('UploadError', [error]);
-            });
+async function uploadFileInChunks(file, chunkSize = 1024 * 1024 * 4) {  // default chunk size (4 MB)
+    const uploadId = ++currentUploadId;
+    const cancelled = () => uploadId !== currentUploadId;
+    showDropZone(false);
+    try {
+        await invoke('StartUpload', [file.name, file.size]);
+        let next = readChunkBase64(file.slice(0, chunkSize));
+        for (let offset = 0, chunkNumber = 0; offset < file.size; offset += chunkSize, chunkNumber++) {
+            const data = await next;
+            if (cancelled()) return;
+            // Lecture du chunk suivant pendant que AL traite le courant
+            if (offset + chunkSize < file.size)
+                next = readChunkBase64(file.slice(offset + chunkSize, offset + 2 * chunkSize));
+            await invoke('UploadChunk', [data, chunkNumber]);
+            if (cancelled()) return;
         }
-    };
+        await invoke('FinishUpload', []);
+        console.log('File Upload finished sucessfully');
+    } catch (e) {
+        if (cancelled()) return;
+        currentUploadId++;
+        showDropZone(true);
+        Microsoft.Dynamics.NAV.InvokeExtensibilityMethod('UploadError', [String(e)]);
+    }
+}
+
+// Appelée depuis AL (CurrPage.ChunkedUploader.CancelUpload)
+function CancelUpload() {
+    currentUploadId++;
+    showDropZone(true);
 }
 
 // Fonction d'initialisation (appelée au startup, ex: dans startup.js)
@@ -57,7 +69,7 @@ function initUploader() {
     var addin = document.getElementById('controlAddIn');
 
     addin.innerHTML = '<label for="images" class="drop-container card" id="dropcontainer">Upload-Max<span class="drop-title">Drop a file here</span><input type="file" id="uploadFile"><span id="status"></span></label>';
-  
+
     // Styling
     const dropContainer = document.getElementById("dropcontainer")
     const fileInput = document.getElementById("uploadFile")
@@ -85,8 +97,7 @@ function initUploader() {
         }
     })
 
-    var input = document.getElementById('uploadFile');
-    input.addEventListener("change", async (e) => {  
+    fileInput.addEventListener("change", async (e) => {
         let file = e.target.files[0];
         if (file) {
             uploadFileInChunks(file);

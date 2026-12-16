@@ -1,9 +1,13 @@
-permissionset 51000 "Imp-Exp Company"
+permissionset 51000 "TOO CARC"
 {
+    // Full use of the CARC company import / export : archives, their metadata and the threads of an import or export.
     Assignable = true;
-    Permissions = tabledata "TOO All Types" = RIMD,
+    Caption = 'CARC Company Import-Export', Comment = 'Import-export de société CARC';
+    Permissions =
+        tabledata "TOO All Types" = RIMD,
         tabledata "TOO Pipou Archive" = RIMD,
         tabledata "TOO Pipou Archive Dict." = RIMD,
+        tabledata "TOO Pipou Archive Entity" = RIMD,
         tabledata "TOO Pipou Archive Fields" = RIMD,
         tabledata "TOO Pipou Archive Files" = RIMD,
         tabledata "TOO Pipou Archive Tables" = RIMD,
@@ -13,6 +17,7 @@ permissionset 51000 "Imp-Exp Company"
         table "TOO All Types" = X,
         table "TOO Pipou Archive" = X,
         table "TOO Pipou Archive Dict." = X,
+        table "TOO Pipou Archive Entity" = X,
         table "TOO Pipou Archive Fields" = X,
         table "TOO Pipou Archive Files" = X,
         table "TOO Pipou Archive Tables" = X,
@@ -20,9 +25,11 @@ permissionset 51000 "Imp-Exp Company"
         table "TOO Pipou Thread" = X,
         table "TOO Temp Blob" = X,
         codeunit "TOO Advanced Compression Mgt." = X,
+        codeunit "TOO CARC Blob Mgt." = X,
+        codeunit "TOO CARC Codec" = X,
+        codeunit "TOO CARC colstore Mgt." = X,
+        codeunit "TOO CPIO Mgt." = X,
         codeunit "TOO Pipou Archive Meta Mgt." = X,
-        codeunit "TOO Pipou Blob Mgt." = X,
-        codeunit "TOO Pipou colstore Mgt." = X,
         codeunit "TOO Pipou Export Data" = X,
         codeunit "TOO Pipou Import Data" = X,
         codeunit "TOO Pipou Import Events" = X,
@@ -31,12 +38,17 @@ permissionset 51000 "Imp-Exp Company"
         codeunit "TOO Pipou Threads Mgt." = X,
         codeunit "TOO TAR Mgt." = X,
         codeunit "TOO WriteInsideTryEnabled" = X,
+        codeunit "TOO ZSTD Data Compression" = X,
+        page "TOO Compression Benchmark" = X,
+        page "TOO Pipou Arch. Entity FactBox" = X,
         page "TOO Pipou Archive Card" = X,
+        page "TOO Pipou Archive Entities" = X,
         page "TOO Pipou Archive Fields" = X,
         page "TOO Pipou Archive Files" = X,
         page "TOO Pipou Archive Tables" = X,
         page "TOO Pipou Archives" = X,
         page "TOO Pipou Export Asst. Setup" = X,
+        page "TOO Pipou Export Companies" = X,
         page "TOO Pipou Export Fields" = X,
         page "TOO Pipou Export Tables Sub" = X,
         page "TOO Pipou Import Asst. Setup" = X,

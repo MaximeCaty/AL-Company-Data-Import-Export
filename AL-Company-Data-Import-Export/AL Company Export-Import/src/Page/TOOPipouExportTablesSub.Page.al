@@ -1,7 +1,7 @@
 page 51011 "TOO Pipou Export Tables Sub"
 {
     ApplicationArea = All;
-    Caption = 'Tables to export';
+    Caption = 'Tables to export', Comment = 'Tables a exporter';
     InsertAllowed = false;
     PageType = ListPart;
     SourceTable = "TOO Pipou Archive Tables";
@@ -35,7 +35,8 @@ page 51011 "TOO Pipou Export Tables Sub"
                 }
                 field(NoOfFields; NoOfFields)
                 {
-                    Caption = 'No. of Fields';
+                    Caption = 'No. of Fields', Comment = 'Nombre de champs';
+                    ToolTip = 'Shows the number of fields of the table that are included in the export.', Comment = 'Affiche le nombre de champs de la table inclus dans l''export.';
                     Editable = false;
 
                     trigger OnDrillDown()

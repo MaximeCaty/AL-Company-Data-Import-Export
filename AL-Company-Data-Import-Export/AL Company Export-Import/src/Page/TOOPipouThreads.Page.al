@@ -1,7 +1,7 @@
 page 51020 "TOO Pipou Threads"
 {
     ApplicationArea = All;
-    Caption = 'Import/Export Active Threads';
+    Caption = 'Import/Export Active Threads', Comment = 'Import/export threads actifs';
     Editable = false;
     PageType = ListPart;
     SourceTable = "TOO Pipou Thread";
@@ -13,15 +13,21 @@ page 51020 "TOO Pipou Threads"
             repeater(Group)
             {
                 field("Thread No."; Rec."Thread No.") { }
-                field(SystemCreatedAt; Rec.SystemCreatedAt) { }
+                field(SystemCreatedAt; Rec.SystemCreatedAt)
+                {
+                    Caption = 'Started At', Comment = 'Démarré le';
+                    ToolTip = 'Specifies when the thread was created, that is when its session was started.', Comment = 'Spécifie quand le thread a été créé, c''est-à-dire quand sa session a été démarrée.';
+                }
                 field(Status; Rec.Status) { }
                 field(ThreadProgress; ThreadProgress)
                 {
-                    Caption = 'Progression %';
+                    Caption = 'Progression %', Comment = 'Progression';
+                    ToolTip = 'Shows the progress of the thread as a percentage.', Comment = 'Affiche l''avancement du thread en pourcentage.';
                 }
                 field(ThreadProgressBar; ThreadProgressBar)
                 {
-                    Caption = 'Progress Bar';
+                    Caption = 'Progress Bar', Comment = 'Barre de progression';
+                    ToolTip = 'Shows the progress of the thread as a progress bar.', Comment = 'Affiche l''avancement du thread sous forme de barre de progression.';
                     Editable = false;
                     Width = 15;
                 }
@@ -63,5 +69,5 @@ page 51020 "TOO Pipou Threads"
 
     var
         ThreadProgress: Integer;
-        ThreadProgressBar: Text[20];
+        ThreadProgressBar: Text;
 }

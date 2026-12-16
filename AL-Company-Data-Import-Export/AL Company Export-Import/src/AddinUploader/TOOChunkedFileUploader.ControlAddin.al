@@ -4,12 +4,15 @@ controladdin "TOO ChunkedFileUploader"
     MinimumWidth = 380;
     RequestedHeight = 180;
     RequestedWidth = 380;
-    StartupScript = 'src/AddinUploader/uploader.js';
-    StyleSheets = 'src/AddinUploader/uploader.css';
+    StartupScript = 'uploader.js';
+    StyleSheets = 'uploader.css';
 
     // Événements déclenchés par JS
     event StartUpload(UploadedFileName: Text; TotalSize: Integer);
-    event UploadChunk(BinaryTextChunk: BigText; ChunkNumber: Integer);
+    event UploadChunk(Base64Chunk: Text; ChunkNumber: Integer);
     event FinishUpload();
     event UploadError(ErrorMessage: Text);
+
+    // Stoppe l'envoi des chunks et réaffiche la zone de dépôt
+    procedure CancelUpload();
 }

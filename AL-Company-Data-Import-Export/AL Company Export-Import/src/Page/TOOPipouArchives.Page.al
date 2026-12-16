@@ -1,7 +1,7 @@
 page 51007 "TOO Pipou Archives"
 {
     ApplicationArea = All;
-    Caption = 'Company Data Archives List';
+    Caption = 'Company Data Archives', Comment = 'Archives de données Pipou';
     CardPageId = "TOO Pipou Archive Card";
     InsertAllowed = false;
     ModifyAllowed = false;
@@ -55,7 +55,8 @@ page 51007 "TOO Pipou Archives"
         {
             action(Download)
             {
-                Caption = 'Download archive';
+                Caption = 'Download archive', Comment = 'Télécharger l''archive';
+                ToolTip = 'Download the selected archive file to your computer after confirming its approximate size.', Comment = 'Téléchargez le fichier d''archive sélectionné sur votre ordinateur après confirmation de sa taille approximative.';
                 Image = Download;
                 Promoted = true;
                 PromotedCategory = Process;
@@ -64,7 +65,7 @@ page 51007 "TOO Pipou Archives"
 
                 trigger OnAction()
                 var
-                    ConfirmLbl: Label 'This archive file is ~%1 %2.\ Download the file ?';
+                    ConfirmLbl: Label 'This archive file is ~%1 %2.\ Download the file ?', Comment = 'Le fichier d''archive fait environ %1 %2.\ Télécharger le fichier ?';
                 begin
                     if Confirm(StrSubstNo(ConfirmLbl, Round(Rec."Files Compressed Size (KB)" / 1024, 0.1), 'MB')) then
                         Rec.DownloadArchiveFile();
@@ -72,13 +73,13 @@ page 51007 "TOO Pipou Archives"
             }
             action(Apply)
             {
-                Caption = 'Apply Data';
+                Caption = 'Apply Data', Comment = 'Appliquer les données';
                 Image = ImportDatabase;
                 Promoted = true;
                 PromotedCategory = Process;
                 PromotedIsBig = true;
                 PromotedOnly = true;
-                ToolTip = 'Apply archive data content to a specific company';
+                ToolTip = 'Apply archive data content to a specific company', Comment = 'Appliquer le contenu des données d''archive à une société spécifié';
 
                 trigger OnAction()
                 var
@@ -94,7 +95,8 @@ page 51007 "TOO Pipou Archives"
             }
             action(Reset)
             {
-                Caption = 'Reset Import State';
+                Caption = 'Reset Import State', Comment = 'Réinitialiser l’état d’importation';
+                ToolTip = 'Reset the import progress of the selected archive (imported files, truncation flags, import log) so that the import can be redone.', Comment = 'Réinitialisez l''avancement d''import de l''archive sélectionnée (fichiers importés, indicateurs de troncature, journal d''import) pour pouvoir refaire l''import.';
                 Image = ResetStatus;
                 Promoted = true;
                 PromotedCategory = Process;
@@ -106,12 +108,13 @@ page 51007 "TOO Pipou Archives"
                     ArchFiles: Record "TOO Pipou Archive Files";
                     ArchTables: Record "TOO Pipou Archive Tables";
                     ArchLogs: Record "TOO Pipou Import Log";
-                    StatusErrLbl: Label 'The processing state must be empty to reset import.';
+                    StatusErrLbl: Label 'The processing state must be empty to reset import.', Comment = 'L’état de traitement doit être vide pour réinitialiser l’importation.';
+                    ResetImportQst: Label 'Continue and reset any current import progression for selected archive "%1" ?', Comment = 'Continuer et réinitialiser la progression de l''importation en cours pour l''archive sélectionnée "%1" ?';
                 begin
                     if not (Rec."Process Status" in [Rec."Process Status"::" ", Rec."Process Status"::"✅ Imported", Rec."Process Status"::"✅ Partially Imported"]) then
                         Error(StatusErrLbl);
 
-                    if Confirm(StrSubstNo('Continue and reset any current import progression for selected archive "%1" ?', Rec."Archive Name")) then begin
+                    if Confirm(StrSubstNo(ResetImportQst, Rec."Archive Name")) then begin
                         Rec."Process Status" := Rec."Process Status"::" ";
                         Rec.Modify();
                         ArchFiles.SetRange("Archive ID", Rec."Archive ID");
@@ -125,13 +128,13 @@ page 51007 "TOO Pipou Archives"
             }
             action(ImportPath)
             {
-                Caption = 'Upload Archive';
+                Caption = 'Upload Archive', Comment = 'Upload un fichier';
                 Image = Import;
                 Promoted = true;
                 PromotedCategory = Process;
                 PromotedIsBig = true;
                 PromotedOnly = true;
-                ToolTip = 'Upload and store an archive file using among import method of your choice.';
+                ToolTip = 'Upload and store an archive file using among import method of your choice.', Comment = 'Upload un fichier local avec le chemin d''acces windows';
 
 
                 trigger OnAction()
