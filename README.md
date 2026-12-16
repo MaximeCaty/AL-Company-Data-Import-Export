@@ -29,20 +29,22 @@ Requires Business Central **23.0 or later**.
 
 ## Whats new in V3
 
-> ⚠️ V3 can not import archive built with older version. If you need to import older archive format, please install the matching release version from this repository.
-
 - Support several companies in one archive
 - Support BC 29 direct sql import for OnPrem (no companion tables)
-- Include User-related system tables such as permissions and personalizations
+- **Significantly faster** import and Export
+- **Significantly smaller** archive size
+- Bug fixs : JS uploader (for archive >350MB), license restricted table issue
+
+> ⚠️ V3 can not import archive built with older version. If you need to import older archive format, please install the matching release version from this repository.
+
 - New archive data format : [CARC file format](https://github.com/MaximeCaty/CARC-File-Format), open spec any tool can read or write
    - Per column codecs (VarInt, Delta, Front coding, Same As) reduce raw data length up to 25%
-   - New container format : cpio instead of TAR, 512 bytes alignment reduced to 4 bytes
+   - New container format : cpio instead of TAR : 512 bytes alignment reduced to 4 bytes
 - Dictionaries reworked : foreign-key dictionaries built in parallel with no extra table read
     - New per-chunk dictionary also covers any repeated text column
-- SaaS compatible zStd compression in pure AL (5-10% gain over gzip)
+- **Cloud compatible zStd compression** in pure AL (5-10% gain over gzip)
 - One compression level to pick (Fast / Medium / High) : only High is OnPrem-only
-- Faster export, Faster On-Prem import
-- Bug fixs : JS uploader (for archive >350MB), license restricted table issue
+
 
 ## Contents
 
