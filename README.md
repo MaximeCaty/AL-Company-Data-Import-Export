@@ -10,7 +10,7 @@ Export a company to a compressed archive, import it into another instance: diffe
 
 The modern replacement for NAV's *"Import / Export Data File"* — without the frozen client, the all-or-nothing rollback, or the failure on the first schema difference.
 
-<img src="AL-Company-Data-Import-Export/Images/AL-Export-UI.png" alt="Assisted company data export wizard" width="70%"/>
+<img src="AL-Company-Data-Import-Export/Images/AL-Export-UI.png" alt="Assisted company data export wizard" width="100%"/>
 
 **8.6 million records · 45 GB mdf database → 166 MB archive → imported in 5 minutes.** *(on-premise, 4 threads — full numbers in [Performance](#4-performance))*
 
