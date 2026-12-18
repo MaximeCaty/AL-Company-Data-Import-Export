@@ -372,6 +372,70 @@ page 51018 "TOO Pipou Import Asst. Setup"
                 }
             }
             #endregion
+
+            #region Step 6 Result
+            group(Step6)
+            {
+                Caption = 'Import finished', Comment = 'Import terminé';
+                Visible = Step6Visible;
+
+                field(ResultTxt; ResultTxt)
+                {
+                    ShowCaption = false;
+                    Editable = false;
+                    MultiLine = true;
+                    StyleExpr = ResultStyle;
+                    ToolTip = 'Shows the outcome of the import.', Comment = 'Affiche le résultat de l''import.';
+                }
+                group(Group61)
+                {
+                    Caption = 'Import log', Comment = 'Journal d''import';
+
+                    field(WarnCount; WarnCount)
+                    {
+                        Caption = 'Warnings', Comment = 'Avertissements';
+                        ToolTip = 'Shows the number of warnings logged by this import; click to open them.', Comment = 'Affiche le nombre d''avertissements journalisés par cet import ; cliquez pour les ouvrir.';
+                        Editable = false;
+                        StyleExpr = WarnStyle;
+
+                        trigger OnDrillDown()
+                        var
+                            Logs: Record "TOO Pipou Import Log";
+                        begin
+                            ShowLogs(Logs.Status::Warning);
+                        end;
+                    }
+                    field(ErrCount; ErrCount)
+                    {
+                        Caption = 'Errors', Comment = 'Erreurs';
+                        ToolTip = 'Shows the number of errors logged by this import; click to open them.', Comment = 'Affiche le nombre d''erreurs journalisées par cet import ; cliquez pour les ouvrir.';
+                        Editable = false;
+                        StyleExpr = ErrStyle;
+
+                        trigger OnDrillDown()
+                        var
+                            Logs: Record "TOO Pipou Import Log";
+                        begin
+                            ShowLogs(Logs.Status::Error);
+                        end;
+                    }
+                }
+                field(OpenArchiveCard; OpenArchiveCardLbl)
+                {
+                    ShowCaption = false;
+                    Editable = false;
+                    ToolTip = 'Opens the card of the imported archive, with its tables, files and threads.', Comment = 'Ouvre la fiche de l''archive importée, avec ses tables, fichiers et threads.';
+
+                    trigger OnDrillDown()
+                    var
+                        Archive: Record "TOO Pipou Archive";
+                    begin
+                        if Archive.Get(Rec."Archive Name", Rec."Archive ID") then
+                            Page.Run(Page::"TOO Pipou Archive Card", Archive);
+                    end;
+                }
+            }
+            #endregion
         }
     }
 
@@ -411,13 +475,28 @@ page 51018 "TOO Pipou Import Asst. Setup"
                 Caption = 'Start Import 🚀', Comment = 'Lancer l''import 🚀';
                 ToolTip = 'Start importing the data of the selected archive into the chosen company.', Comment = 'Lancez l''import des données de l''archive sélectionnée dans la société choisie.';
                 Enabled = FinishEnable;
+                Visible = not Step6Visible;
                 InFooterBar = true;
 
                 trigger OnAction()
                 begin
                     PressedImport := true;
                     StartImport();
-                    Page.Run(Page::"TOO Pipou Archive Card", Rec);
+                    Step := 6;
+                    EnableControls();
+                    CurrPage.Update(false);
+                end;
+            }
+            action(Done)
+            {
+                Caption = 'Close', Comment = 'Fermer';
+                ToolTip = 'Close the import assistant.', Comment = 'Fermez l''assistant d''import.';
+                Visible = Step6Visible;
+                Image = Approve;
+                InFooterBar = true;
+
+                trigger OnAction()
+                begin
                     CurrPage.Close();
                 end;
             }
@@ -578,9 +657,10 @@ page 51018 "TOO Pipou Import Asst. Setup"
         Company: Record Company;
         Logs: Record "TOO Pipou Import Log";
         Import: Codeunit "TOO Pipou Import Multithreads";
-        StartDT: DateTime;
-        ErrCount, WarnCount : Integer;
-        ImportFinishedLbl: Label 'The import has completed in %1.\ Warnings : %2 \ Errors : %3 \ Open the log page ?', Comment = 'L''importation s''est terminée dans %1.\ warnings : %2 \ errors : %3 \ open the log page ?';
+        Elapsed: Duration;
+        SuccessTxt: Label 'The archive %1 was imported into company %2 in %3, without warning nor error.', Comment = 'L''archive %1 a été importée dans la société %2 en %3, sans avertissement ni erreur.';
+        WarningsTxt: Label 'The archive %1 was imported into company %2 in %3. Review the warnings below.', Comment = 'L''archive %1 a été importée dans la société %2 en %3. Consultez les avertissements ci-dessous.';
+        ErrorsTxt: Label 'The import of archive %1 into company %2 finished in %3 with errors. Review them below, then run the import again for the files left.', Comment = 'L''import de l''archive %1 dans la société %2 s''est terminé en %3 avec des erreurs. Consultez-les ci-dessous, puis relancez l''import pour les fichiers restants.';
         CreatingCompanyMsg: Label 'Preparing empty company "%1"...', Comment = 'Préparation de la société vide "%1"...';
         Win: Dialog;
     begin
@@ -600,16 +680,52 @@ page 51018 "TOO Pipou Import Asst. Setup"
         Rec.Modify();
         StartDT := CurrentDateTime;
         Import.MultiThreadImport(Rec, true);
-        Logs.SetRange("Archive ID", Rec."Archive ID");
-        Logs.SetFilter(SystemCreatedAt, '>=%1', StartDT);
+        Elapsed := CurrentDateTime - StartDT;
+        SelectLatestVersion(); // clear instance cache : the logs were written by other sessions
+        SetLogFilter(Logs);
         Logs.SetRange(Status, Logs.Status::Warning);
         WarnCount := Logs.Count();
         Logs.SetRange(Status, Logs.Status::Error);
         ErrCount := Logs.Count();
-        Logs.SetRange(Status);
-        SelectLatestVersion(); // clear instance cache to force SQL table re-read
-        if Confirm(StrSubstNo(ImportFinishedLbl, CurrentDateTime - StartDT, WarnCount, ErrCount)) then
-            Page.Run(Page::"TOO Pipou Import Logs", Logs);
+
+        WarnStyle := 'Standard';
+        ErrStyle := 'Standard';
+        case true of
+            ErrCount > 0:
+                begin
+                    ResultTxt := StrSubstNo(ErrorsTxt, Rec."Archive Name", Rec."Import Destination Company", Elapsed);
+                    ResultStyle := 'Unfavorable';
+                    ErrStyle := 'Unfavorable';
+                    if WarnCount > 0 then
+                        WarnStyle := 'Attention';
+                end;
+            WarnCount > 0:
+                begin
+                    ResultTxt := StrSubstNo(WarningsTxt, Rec."Archive Name", Rec."Import Destination Company", Elapsed);
+                    ResultStyle := 'Attention';
+                    WarnStyle := 'Attention';
+                end;
+            else begin
+                ResultTxt := StrSubstNo(SuccessTxt, Rec."Archive Name", Rec."Import Destination Company", Elapsed);
+                ResultStyle := 'Favorable';
+            end;
+        end;
+    end;
+
+    /// <summary>Logs of the import just run : same archive, written since it started.</summary>
+    local procedure SetLogFilter(var Logs: Record "TOO Pipou Import Log")
+    begin
+        Logs.SetRange("Archive ID", Rec."Archive ID");
+        Logs.SetFilter(SystemCreatedAt, '>=%1', StartDT);
+    end;
+
+    local procedure ShowLogs(Status: Option)
+    var
+        Logs: Record "TOO Pipou Import Log";
+    begin
+        SetLogFilter(Logs);
+        Logs.SetRange(Status, Status);
+        Page.Run(Page::"TOO Pipou Import Logs", Logs);
     end;
     #endregion
 
@@ -627,6 +743,8 @@ page 51018 "TOO Pipou Import Asst. Setup"
                 ShowStep4();
             5:
                 ShowStep5();
+            6:
+                Step6Visible := true; // import done : only the Close button is left
         end;
     end;
 
@@ -637,6 +755,7 @@ page 51018 "TOO Pipou Import Asst. Setup"
         Step3Visible := false;
         Step4Visible := false;
         Step5Visible := false;
+        Step6Visible := false;
         NextEnable := false;
         BackEnable := false;
         FinishEnable := false;
@@ -655,7 +774,11 @@ page 51018 "TOO Pipou Import Asst. Setup"
         Step3Visible: Boolean;
         Step4Visible: Boolean;
         Step5Visible: Boolean;
+        Step6Visible: Boolean;
+        StartDT: DateTime;
         CompanyTotalTables: Integer;
+        ErrCount: Integer;
+        WarnCount: Integer;
         OpenAtStep: Integer;
         Step: Integer;
         CompanyAlreadyExistsErr: Label 'Company %1 already exists. Choose another name or select the destination type "Existing Company".', Comment = 'La société %1 existe déjà. Choisissez un autre nom ou sélectionnez le type de destination "Société existante".';
@@ -666,7 +789,12 @@ page 51018 "TOO Pipou Import Asst. Setup"
         OrLbl: Label '---- OR ----', Comment = '---- OU ----';
         SelectExistingFileLbl: Label 'Select existing uploaded file :', Comment = 'Sélectionner un fichier téléversé existant :';
         UploadNewFileLbl: Label 'Upload a new file', Comment = 'Téléverser une Archive';
+        OpenArchiveCardLbl: Label 'Open the archive card', Comment = 'Ouvrir la fiche de l''archive';
         DestinationType: Option "New Company","Existing Company";
         ImportMethod: Option "AL Record.Insert","DotNet SqlBulkCopy";
         ArchiveName: Text;
+        ErrStyle: Text;
+        ResultStyle: Text;
+        ResultTxt: Text;
+        WarnStyle: Text;
 }

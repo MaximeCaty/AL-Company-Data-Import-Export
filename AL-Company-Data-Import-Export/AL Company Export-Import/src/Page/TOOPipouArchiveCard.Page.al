@@ -48,118 +48,118 @@ page 51021 "TOO Pipou Archive Card"
                     field("Import Duration"; Rec."Import Duration") { }
                 }
             }
-            group(Threads)
+
+
+            field("Process Status"; Rec."Process Status")
             {
-                Visible = IsProcessing;
+                Editable = false;
+            }
+            group(Import)
+            {
+                Caption = 'Import', Comment = 'Import';
+                Visible = (Rec."Process Status" = Rec."Process Status"::"✅ Imported") or (Rec."Process Status" = Rec."Process Status"::"⌛ Importing");
 
-                field("Process Status"; Rec."Process Status")
+                field("Import Entity Name"; Rec."Import Entity Name") { }
+                field("Imported Files"; Rec."Imported Files") { }
+                field("Import Use SQL Bulk"; Rec."Import Use SQL Bulk") { }
+                field("Import Warning / Error"; Rec."Import Warning / Error") { }
+            }
+
+            group(ProcessActions)
+            {
+                ShowCaption = false;
+                Visible = (Rec."Process Status" = Rec."Process Status"::"⌛ Importing") or (Rec."Process Status" = Rec."Process Status"::"⌛ Exporting");
+
+                field(Stop; StopTxt)
                 {
+                    ToolTip = 'Stops the running import or export.', Comment = 'Permet d''arrêter l''import ou l''export en cours.';
                     Editable = false;
+                    ShowCaption = false;
+
+                    trigger OnDrillDown()
+                    var
+                        ActiveSession: Record "Active Session";
+                        Thread: Record "TOO Pipou Thread";
+                        ConfirmLbl: Label 'This action will stop all threads and any uncommited import/export data will be lost. This is irreversible. Continue ?', Comment = 'Cette action arrêtera tous les threads et toutes les données d''importation/exportation non validées seront perdues. C''est irréversible. Continuer ?';
+                    begin
+                        if not Confirm(ConfirmLbl) then
+                            exit;
+
+                        // Check if another export is running
+                        Thread.SetRange("Archive ID", Rec."Archive ID");
+                        if Thread.FindSet() then
+                            repeat
+                                // Close session
+                                if Thread."Session ID" <> 0 then begin
+                                    ActiveSession.SetRange("Session ID", Thread."Session ID");
+                                    if not ActiveSession.IsEmpty then
+                                        StopSession(Thread."Session ID", 'Manually stopped by user ' + UserId());
+                                end;
+                            until Thread.Next() = 0;
+                        Thread.DeleteAll();
+
+                        // Remove exported residual files / clear importing state
+                        if Rec."Process Status" = Rec."Process Status"::"⌛ Exporting" then
+                            Rec.Delete(true);
+                        if Rec."Process Status" = Rec."Process Status"::"⌛ Importing" then begin
+                            Rec."Process Status" := Rec."Process Status"::" ";
+                            Rec.Modify();
+                        end;
+                    end;
+
                 }
-                group(Import)
+                field(Refresh; RefreshTxt)
                 {
-                    Caption = 'Import', Comment = 'Import';
-                    Visible = (Rec."Process Status" = Rec."Process Status"::"✅ Imported") or (Rec."Process Status" = Rec."Process Status"::"⌛ Importing");
+                    ToolTip = 'Refreshes the page to show the latest progress of the import or export.', Comment = 'Permet d''actualiser la page pour afficher l''avancement le plus récent de l''import ou de l''export.';
+                    Editable = false;
+                    ShowCaption = false;
 
-                    field("Import Entity Name"; Rec."Import Entity Name") { }
-                    field("Imported Files"; Rec."Imported Files") { }
-                    field("Import Use SQL Bulk"; Rec."Import Use SQL Bulk") { }
-                    field("Idx Disable Min. Records"; Rec."Idx Disable Min. Records")
-                    {
-                        Enabled = Rec."Import Use SQL Bulk";
-                    }
-                    field("Import Warning / Error"; Rec."Import Warning / Error") { }
+                    trigger OnDrillDown()
+                    begin
+                        CurrPage.ThreadsList.Page.Update(false);
+                        UpdateProcessProgression();
+                    end;
+                }
+                field(AutoRefresh; AutoRefresh)
+                {
+                    Caption = 'Auto-refresh', Comment = 'Actualisation automatique';
+                    ToolTip = 'Specifies whether the page refreshes itself every second while the archive is being imported or exported.', Comment = 'Spécifie si la page s''actualise d''elle-même chaque seconde pendant l''import ou l''export de l''archive.';
                 }
 
-                grid(ProcessActions)
+
+                group(ProgressFields)
                 {
                     ShowCaption = false;
-                    field(Stop; StopTxt)
+                    Visible = (Rec."Process Status" = Rec."Process Status"::"⌛ Importing") or (Rec."Process Status" = Rec."Process Status"::"⌛ Exporting");
+
+                    field(GlobalProgressBar; GlobalProgressBar)
                     {
-                        ToolTip = 'Stops the running import or export.', Comment = 'Permet d''arrêter l''import ou l''export en cours.';
+                        Caption = 'Progression total', Comment = 'Progression totale';
+                        ToolTip = 'Shows the overall progress of the running import or export as a progress bar.', Comment = 'Affiche l''avancement global de l''import ou de l''export en cours sous forme de barre de progression.';
+                        ColumnSpan = 2;
                         Editable = false;
-                        ShowCaption = false;
-
-                        trigger OnDrillDown()
-                        var
-                            ActiveSession: Record "Active Session";
-                            Thread: Record "TOO Pipou Thread";
-                            ConfirmLbl: Label 'This action will stop all threads and any uncommited import/export data will be lost. This is irreversible. Continue ?', Comment = 'Cette action arrêtera tous les threads et toutes les données d''importation/exportation non validées seront perdues. C''est irréversible. Continuer ?';
-                        begin
-                            if not Confirm(ConfirmLbl) then
-                                exit;
-
-                            // Check if another export is running
-                            Thread.SetRange("Archive ID", Rec."Archive ID");
-                            if Thread.FindSet() then
-                                repeat
-                                    // Close session
-                                    if Thread."Session ID" <> 0 then begin
-                                        ActiveSession.SetRange("Session ID", Thread."Session ID");
-                                        if not ActiveSession.IsEmpty then
-                                            StopSession(Thread."Session ID", 'Manually stopped by user ' + UserId());
-                                    end;
-                                until Thread.Next() = 0;
-                            Thread.DeleteAll();
-
-                            // Remove exported residual files / clear importing state
-                            if Rec."Process Status" = Rec."Process Status"::"⌛ Exporting" then
-                                Rec.Delete(true);
-                            if Rec."Process Status" = Rec."Process Status"::"⌛ Importing" then begin
-                                Rec."Process Status" := Rec."Process Status"::" ";
-                                Rec.Modify();
-                            end;
-                        end;
-
+                        Width = 25;
                     }
-                    field(Refresh; RefreshTxt)
+
+                    field(GlobalEstRemDuration; GlobalEstRemDuration)
                     {
-                        ToolTip = 'Refreshes the page to show the latest progress of the import or export.', Comment = 'Permet d''actualiser la page pour afficher l''avancement le plus récent de l''import ou de l''export.';
+                        Caption = 'Estimated Remaining Duration', Comment = 'Durée restante estimée';
+                        ToolTip = 'Shows the estimated time left before the running import or export completes.', Comment = 'Affiche le temps restant estimé avant la fin de l''import ou de l''export en cours.';
                         Editable = false;
-                        ShowCaption = false;
-
-                        trigger OnDrillDown()
-                        begin
-                            CurrPage.ThreadsList.Page.Update(false);
-                            UpdateProcessProgression();
-                        end;
+                        Width = 15;
                     }
-                    field(AutoRefresh; AutoRefresh)
+                    field(AvgRecPerSecond; AvgRecPerSecond)
                     {
-                        Caption = 'Auto-refresh', Comment = 'Actualisation automatique';
-                        ToolTip = 'Specifies whether the page refreshes itself every second while the archive is being imported or exported.', Comment = 'Spécifie si la page s''actualise d''elle-même chaque seconde pendant l''import ou l''export de l''archive.';
+                        Caption = 'Avg. Rec/S', Comment = 'Rec/S Moy.';
+                        ToolTip = 'Shows the average number of records processed per second since the running import or export started.', Comment = 'Affiche le nombre moyen d''enregistrements traités par seconde depuis le début de l''import ou de l''export en cours.';
+                        Editable = false;
                     }
-                }
-
-
-
-                field(GlobalProgressBar; GlobalProgressBar)
-                {
-                    Caption = 'Progression total', Comment = 'Progression totale';
-                    ToolTip = 'Shows the overall progress of the running import or export as a progress bar.', Comment = 'Affiche l''avancement global de l''import ou de l''export en cours sous forme de barre de progression.';
-                    ColumnSpan = 2;
-                    Editable = false;
-                    Width = 25;
-                }
-
-                field(GlobalEstRemDuration; GlobalEstRemDuration)
-                {
-                    Caption = 'Estimated Remaining Duration', Comment = 'Durée restante estimée';
-                    ToolTip = 'Shows the estimated time left before the running import or export completes.', Comment = 'Affiche le temps restant estimé avant la fin de l''import ou de l''export en cours.';
-                    Editable = false;
-                    Width = 15;
-                }
-                field(AvgRecPerSecond; AvgRecPerSecond)
-                {
-                    Caption = 'Avg. Rec/S', Comment = 'Rec/S Moy.';
-                    ToolTip = 'Shows the average number of records processed per second since the running import or export started.', Comment = 'Affiche le nombre moyen d''enregistrements traités par seconde depuis le début de l''import ou de l''export en cours.';
-                    Editable = false;
                 }
             }
             group(ThreadsPart)
             {
                 ShowCaption = false;
-                Visible = IsProcessing;
+                Visible = (Rec."Process Status" = Rec."Process Status"::"⌛ Importing") or (Rec."Process Status" = Rec."Process Status"::"⌛ Exporting");
 
                 part(ThreadsList; "TOO Pipou Threads")
                 {

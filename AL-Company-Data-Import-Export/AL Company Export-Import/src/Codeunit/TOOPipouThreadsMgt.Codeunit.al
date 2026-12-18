@@ -282,14 +282,20 @@ codeunit 51015 "TOO Pipou Threads Mgt."
     var
         ArchiveFiles: Record "TOO Pipou Archive Files";
         Bytes: Decimal;
+        Rows: Decimal;
     begin
+        // Summed in AL, not CalcSums : SQL SUM over an Integer column is an int and overflows past 2 GB of archive
         ArchiveFiles.ReadIsolation := ArchiveFiles.ReadIsolation::ReadUncommitted;
         ArchiveFiles.SetRange("Archive ID", ArchiveID);
-        ArchiveFiles.CalcSums("Uncompressed Length", "Number Of Recs");
-        if (ArchiveFiles."Number Of Recs" <= 0) or (ArchiveFiles."Uncompressed Length" <= 0) then
+        ArchiveFiles.SetLoadFields("Uncompressed Length", "Number Of Recs");
+        if ArchiveFiles.FindSet() then
+            repeat
+                Bytes += ArchiveFiles."Uncompressed Length";
+                Rows += ArchiveFiles."Number Of Recs";
+            until ArchiveFiles.Next() = 0;
+        if (Rows <= 0) or (Bytes <= 0) then
             exit(200); // no size in the metadata : the cost is then the record count alone
-        Bytes := ArchiveFiles."Uncompressed Length";
-        RowFixedCost := Round(2 * Bytes / ArchiveFiles."Number Of Recs", 1, '>');
+        RowFixedCost := Round(2 * Bytes / Rows, 1, '>');
     end;
 
     /// <summary>
